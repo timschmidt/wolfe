@@ -71,7 +71,7 @@ const CATEGORIES: &[Category] = &[
     },
     Category {
         name: "Images",
-        requires: &["ffmpeg (for avif, heic, heif and psd)"],
+        requires: &["ffmpeg (for avif and psd)", "heif-dec or heif-convert (for heic and heif)"],
         kind: Kind::Image,
         extensions: &[
             ".avif", ".bmp", ".gif", ".heic", ".heif", ".jpeg", ".jpg", ".png", ".psd", ".tif", ".tiff", ".webp",

@@ -425,6 +425,23 @@ fn pictures_through_ffmpeg() {
     }
 }
 
+/// Four tiles, as phones store photos: red, green, blue and white.
+#[test]
+fn tiled_heic() {
+    let dir = dir();
+    let path = write(&dir, "a.heic", include_bytes!("../testdata/tiled.heic"));
+    if !have("heif-dec") && !have("heif-convert") {
+        // ffmpeg may be there, but would show the red tile only.
+        return assert!(failure(&path).contains("`heif-dec` or `heif-convert`"));
+    }
+    let found = extract(&path);
+    let picture = picture(&found.items[0]);
+    assert_eq!(picture.dimensions(), (256, 256));
+    for (x, y, color) in [(64, 64, [255, 0, 0]), (192, 64, [0, 255, 0]), (64, 192, [0, 0, 255]), (192, 192, [255; 3])] {
+        assert!(close(*picture.get_pixel(x, y), color), "{x} {y}: {:?}", picture.get_pixel(x, y));
+    }
+}
+
 // ---------------------------------------------------------------- sound and video
 
 struct Parrot;

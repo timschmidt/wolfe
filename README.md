@@ -58,7 +58,8 @@ These programs are used if they are on `PATH`; without one, only its formats can
 | Program | Needed for |
 |---|---|
 | LibreOffice (`soffice`) | office documents |
-| `ffmpeg`, `ffprobe` | audio, video, and AVIF, HEIC and PSD pictures |
+| `ffmpeg`, `ffprobe` | audio, video, and AVIF and PSD pictures |
+| `heif-dec` or `heif-convert` (libheif) | HEIC and HEIF pictures |
 | [F3D](https://f3d.app) 3 or newer (`f3d`) | 3D models |
 | `unrar` or `7z` | `.rar`, `.cbr` |
 | `ddjvu` (DjVuLibre) | DjVu |
