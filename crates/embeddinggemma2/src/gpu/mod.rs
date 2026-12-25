@@ -298,9 +298,9 @@ impl Gpu {
         let bf16 = precision == Precision::Bf16;
         let ptx = if bf16 {
             let src = format!("#define EG_BF16\n#define FLASH_D512_BK {FLASH_D512_BK}\n{KERNELS}\n{KERNELS_SM80}");
-            compile_ptx_with_opts(src, CompileOptions { use_fast_math: Some(false), arch: Some("compute_80"), ..Default::default() })
+            compile_ptx_with_opts(src, CompileOptions { use_fast_math: Some(false), arch: Some("compute_80"), options: vec![CXX_STD.into()], ..Default::default() })
         } else {
-            compile_ptx_with_opts(KERNELS, CompileOptions { use_fast_math: Some(false), ..Default::default() })
+            compile_ptx_with_opts(KERNELS, CompileOptions { use_fast_math: Some(false), options: vec![CXX_STD.into()], ..Default::default() })
         }
         .map_err(|e| anyhow!("NVRTC failed to compile the kernels: {e:?}"))?;
         let module = ctx.load_module(ptx).map_err(|e| anyhow!("loading kernels: {e:?}"))?;
@@ -1932,6 +1932,26 @@ impl GpuLinear {
     }
 }
 
+/// The kernels are C++17. NVRTC 12+ assumes that already; NVRTC 11 (which the unversioned
+/// `libnvrtc.so` can resolve to on a machine with several toolkits) defaults to C++03.
+const CXX_STD: &str = "--std=c++17";
+
+/// Versions of the libraries that were actually loaded, for messages: (cuBLAS, NVRTC).
+fn library_versions() -> (String, String) {
+    let blas = {
+        use cublas_sys::libraryPropertyType_t::{MAJOR_VERSION as MAJOR, MINOR_VERSION as MINOR};
+        let get = |p| {
+            let mut v = 0;
+            unsafe { cublas_sys::cublasGetProperty(p, &mut v) };
+            v
+        };
+        format!("{}.{}", get(MAJOR), get(MINOR))
+    };
+    let (mut major, mut minor) = (0, 0);
+    unsafe { cudarc::nvrtc::sys::nvrtcVersion(&mut major, &mut minor) };
+    (blas, format!("{major}.{minor}"))
+}
+
 /// Probe for a usable CUDA device without failing hard.
 pub fn try_open(ordinal: usize, precision: Precision) -> Result<Gpu> {
     // With dynamic loading, cudarc panics (instead of returning an error) when a CUDA library
@@ -1939,13 +1959,17 @@ pub fn try_open(ordinal: usize, precision: Precision) -> Result<Gpu> {
     // catch_unwind is a backstop for anything the probe cannot see.
     let present = |name: &str, found: bool| if found { Ok(()) } else { Err(anyhow!("{name} not found")) };
     unsafe {
-        present("NVIDIA driver (nvcuda)", cudarc::driver::sys::is_culib_present())
-            .and(present("cuBLAS 13.x (cublas64_13.dll)", cudarc::cublas::sys::is_culib_present()))
-            .and(present("NVRTC 13.x (nvrtc64_130_0.dll)", cudarc::nvrtc::sys::is_culib_present()))
+        present("the NVIDIA driver library (libcuda.so.1)", cudarc::driver::sys::is_culib_present())
+            .and(present("cuBLAS (libcublas.so.13 or libcublas.so.12)", cudarc::cublas::sys::is_culib_present()))
+            .and(present("NVRTC (libnvrtc.so.13 or libnvrtc.so.12)", cudarc::nvrtc::sys::is_culib_present()))
     }
-    .context("CUDA libraries are not available (install the NVIDIA driver and CUDA 13.x runtime, and put its bin directory on PATH)")?;
+    .context("CUDA is not available: it needs the NVIDIA driver and the CUDA 12 or CUDA 13 runtime libraries, in a directory known to the dynamic linker (ldconfig or LD_LIBRARY_PATH)")?;
     match std::panic::catch_unwind(|| Gpu::new(ordinal, precision)) {
-        Ok(gpu) => gpu.context("initialising CUDA (driver, cuBLAS and NVRTC must be installed)"),
+        Ok(gpu) => gpu.with_context(|| {
+            let versions = std::panic::catch_unwind(library_versions);
+            let (blas, nvrtc) = versions.unwrap_or_else(|_| ("?".into(), "?".into()));
+            format!("initialising CUDA (cuBLAS {blas}, NVRTC {nvrtc})")
+        }),
         Err(payload) => {
             let msg = payload
                 .downcast_ref::<String>()
