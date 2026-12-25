@@ -1,303 +1,201 @@
 # Wolfe
-Multimodal semantic file search for intelligently investigating your files
 
-Local only, 100% offline, your data stays on your computer.
+Multimodal semantic file search for intelligently investigating your files.
 
-# How it works
-Wolfe uses LibreOffice, ffmpeg, mupdf, F3D, and a small set of structured-text/container extractors to decompose almost any file into streams of audio, text, and images. Audio streams are processed through YAMNet to identify audio events and type. When speech is detected, an additional processing step through Whisper Large v3 is used to transcribe and optionally translate it to text. When music is detected, an additional processing step through Qwen 2.5 Omni 7B is used to characterize and describe the music in text. CAD / 3D files supported by F3D are inspected for textual metadata and rendered into a fixed set of centered orthographic screenshots from the cardinal directions plus an isometric view. Archives are unpacked and recursively ingested through the same pipeline, email files extract message text and attachments, SQLite databases extract schema and sample rows, and notebooks extract markdown, code, and textual outputs. The resulting streams of images and text are passed through Jina Embedding v4 to generate the embeddings stored in the database with file metadata.
+Describe what you are looking for and Wolfe finds it: in text, documents, code, pictures, recordings, videos,
+e-mail, archives, databases and 3D models. Agents can do the same through the built-in
+[MCP server](#for-ai-agents-mcp).
 
-Search text is passed through Jina Embedding v4 to produce an embedding.  When queried with the search embedding, the database returns the closest matches and their associated metadata.
+Local only. Your data stays on your computer; the network is used once, to download the models.
 
-### Supported File Types
+## How it works
 
-- Text: UTF-8 text files, including common plaintext formats such as `.cfg` `.ics` `.ini` `.jsonl` `.log` `.md` `.rst` `.srt` `.toml` `.vtt` `.yaml` `.yml` and other unknown-but-UTF-8 plaintext files
-- MuPDF-backed paged documents: `.pdf` `.djvu` `.epub` `.ps`
-- LibreOffice-converted documents: `.csv` `.dbf` `.dif` `.doc` `.docm` `.docx` `.dot` `.dotm` `.dotx` `.fodg` `.fodp` `.fods` `.fodt` `.htm` `.html` `.mht` `.mhtml` `.odb` `.odc` `.odf` `.odg` `.odm` `.odp` `.ods` `.odt` `.oth` `.otp` `.ots` `.ott` `.otg` `.otm` `.pot` `.potm` `.potx` `.pps` `.ppsm` `.ppsx` `.ppt` `.pptm` `.pptx` `.rtf` `.sda` `.sdc` `.sdd` `.sdw` `.slk` `.svg` `.sxc` `.sxd` `.sxg` `.sxi` `.sxm` `.sxw` `.tab` `.tsv` `.txt` `.uot` `.uop` `.uos` `.uof` `.vdx` `.vsd` `.vsdx` `.wp`, `.wp4`, `.wp5`, `.wp6`, `.wp7`, `.wpd` `.xhtml` `.xls` `.xlsm` `.xlsx` `.xlt` `.xltm` `.xltx` `.xml` 
-- CAD / 3D through F3D: `.3ds` `.gltf` `.glb` `.obj` `.ply` `.stl` `.vtm` `.vti` `.vtk` `.vtp` `.vtr` `.vts` `.vtu` `.wrl` `.x3d`
-- Images: `.avif` `.bmp` `.gif` `.heic` `.heif` `.jpeg` `.jpg` `.png` `.psd` `.tif` `.tiff` `.webp`
-- Audio: `.aac` `.aif` `.aiff` `.au` `.flac` `.m4a` `.mp3` `.ogg` `.opus` `.wav` `.webm`
-- Video: `.3gp` `.avi` `.m2ts` `.m4v` `.mkv` `.mov` `.mp4` `.mpeg` `.mpg` `.ts` `.webm`
-- Email / mailbox: `.eml` `.mbox`
-- Notebook / database: `.ipynb` `.db3` `.sqlite` `.sqlite3`
-- Archives and comic containers: `.zip` `.tar` `.tgz` `.tbz2` `.txz` `.7z` `.cbz` `.cbr`
+Wolfe is written in Rust, inference included. There is no Python.
 
-### Ingestion Diagram
+| Job | Model |
+|---|---|
+| Embedding text, images and sound in one space | [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) |
+| Speech recognition, 25 European languages | [Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) |
+| Sound events ("Dog", "Music", "Siren") | [YAMNet](https://huggingface.co/zeropointnine/yamnet-onnx) |
+
+Files are taken apart into text, images and half-minute pieces of sound. Each piece is embedded and stored in a
+[LanceDB](https://lancedb.com) table next to its path and position. A query is embedded the same way, and the
+closest pieces are the results.
 
 ```mermaid
-flowchart TD
-    A[Input File] --> B{File Type}
-
-    B -->|Text| T[Read Text File]
-    T --> T1[Chunk Text]
-    T1 --> T2[Embed Text Chunks]
-    T2 --> T3[Store Text Records]
-
-    B -->|PDF| P[Extract PDF Text]
-    B -->|Document| D[Convert to PDF via LibreOffice]
-    D --> P
-    P --> P1[Chunk Text]
-    P1 --> P2[Embed Text Chunks]
-    P2 --> P3[Store Text Records]
-    P --> P4[Render Pages to Images]
-    P4 --> P5[Embed Page Images]
-    P5 --> P6[Store Image Records]
-
-    B -->|MuPDF Docs| M[Extract Text via MuPDF]
-    M --> M1[Render Pages to Images]
-    M --> M2[Embed Text Chunks]
-    M2 --> M3[Store Text Records]
-    M1 --> M4[Embed Page Images]
-    M4 --> M5[Store Image Records]
-
-    B -->|CAD| C[Load CAD through F3D]
-    C --> C1[Extract F3D Text Metadata]
-    C1 --> C2[Embed Metadata Text]
-    C2 --> C3[Store CAD Text Records]
-    C --> C4[Render Cardinal + Isometric Views]
-    C4 --> C5[Embed View Images]
-    C5 --> C6[Store CAD Image Records]
-
-    B -->|Archive| AR[Extract Archive]
-    AR --> AR1[Build Archive Summary Text]
-    AR1 --> AR2[Embed Summary Text]
-    AR2 --> AR3[Store Archive Summary Records]
-    AR --> AR4[Recurse into Extracted Files]
-
-    B -->|Email| E[Extract Headers and Body]
-    E --> E1[Embed Email Text]
-    E1 --> E2[Store Email Text Records]
-    E --> E3[Extract Attachments]
-    E3 --> E4[Recurse into Attachment Files]
-
-    B -->|SQLite| S[Extract Schema and Sample Rows]
-    S --> S1[Embed Database Text]
-    S1 --> S2[Store Database Text Records]
-
-    B -->|Notebook| N[Extract Markdown Code and Outputs]
-    N --> N1[Embed Notebook Text]
-    N1 --> N2[Store Notebook Text Records]
-
-    B -->|Image| I[Load Image]
-    I --> I1[Embed Image]
-    I1 --> I2[Store Image Record]
-
-    B -->|Audio| AU[Classify Audio Events through YAMNet]
-    AU --> AU1[Build Audio Summary Text]
-    AU1 --> AU2[Embed Summary Text]
-    AU2 --> AU3[Store Audio Summary Records]
-    AU --> AU4{Speech Detected?}
-    AU4 -->|Yes| AU5[Whisper Transcription]
-    AU5 --> AU6[Chunk Transcription]
-    AU6 --> AU7[Embed Transcription Chunks]
-    AU7 --> AU8[Store Audio Transcription Records]
-    AU5 --> AU9{Non-English + --translate?}
-    AU9 -->|Yes| AU10[Whisper Forced English]
-    AU10 --> AU11[Chunk Translation]
-    AU11 --> AU12[Embed Translation Chunks]
-    AU12 --> AU13[Store Translation Records]
-    AU --> AU14{Music Detected}
-    AU14 -->|Yes| AU15[Qwen Omni Music Characterization]
-    AU15 --> AU16[Chunk Description]
-    AU16 --> AU17[Embed Description Chunks]
-    AU17 --> AU18[Store Music Characterization Records]
-
-    B -->|Video| V[Extract Subtitle Stream]
-    V --> V1[Chunk Captions]
-    V1 --> V2[Embed Caption Chunks]
-    V2 --> V3[Store Caption Records]
-    V --> V4[Extract Audio Track]
-    V4 --> V5[Audio Pipeline through YAMNet + Whisper]
-    V5 --> V6[Store Audio-Derived Records]
-    V4 --> V10[Audio Music Characterization]
-    V10 --> V11[Store Music Characterization Records]
-    V --> V7[Extract Keyframes]
-    V7 --> V8[Embed Keyframe Images]
-    V8 --> V9[Store Keyframe Image Records]
+flowchart LR
+    F[File] --> D{Format}
+    D -->|text, notebook, database| T[Text]
+    D -->|document| P[PDF] --> T
+    P --> I[Page images]
+    D -->|picture| I
+    D -->|3D model| V[Rendered views] --> I
+    V --> T
+    D -->|video| K[Keyframes] --> I
+    D -->|video| S[Subtitles] --> T
+    D -->|audio, video| A[Sound]
+    A --> R[Transcript and sound events] --> T
+    D -->|archive, e-mail| M[Members] --> F
+    T --> E[EmbeddingGemma 2]
+    I --> E
+    A --> E
+    E --> L[(LanceDB)]
 ```
 
-## Usage
+## Install
+
+You need Rust 1.96 or newer, `protoc`, a C compiler and CMake:
 
 ```bash
-cargo run -- --path /path/to/input.txt
+cargo install --locked --git https://github.com/timschmidt/wolfe wolfe
+wolfe --download-models   # about 4 GB, once
 ```
 
-Optional:
+Or use the container from [wolfe-podman](https://github.com/timschmidt/wolfe-podman), which includes everything.
+
+These programs are used if they are on `PATH`; without one, only its formats cannot be indexed:
+
+| Program | Needed for |
+|---|---|
+| LibreOffice (`soffice`) | office documents |
+| `ffmpeg`, `ffprobe` | audio, video, and AVIF, HEIC and PSD pictures |
+| [F3D](https://f3d.app) (`f3d`) | 3D models |
+| `unrar` or `7z` | `.rar`, `.cbr` |
+| `ddjvu` (DjVuLibre) | DjVu |
+| `ps2pdf` (Ghostscript) | PostScript |
+
+### GPU
+
+With an NVIDIA GPU, Wolfe uses it automatically; otherwise it runs on the CPU, more slowly. The same binary works
+with **CUDA 12** and **CUDA 13**. Only two libraries of the toolkit are needed at run time, and none at build time:
+cuBLAS (`libcublas`, `libcublasLt`) and NVRTC (`libnvrtc`, `libnvrtc-builtins`). CUDA 13 needs driver 580 or newer.
+Speech recognition uses Vulkan, which is part of the graphics driver.
+
+## Use
 
 ```bash
-cargo run -- --path /path/to/input-or-directory --task retrieval --python python3 --db wolfe.lance
-cargo run -- --path /path/to/input-or-directory --translate --db wolfe.lance
-cargo run -- --path /path/to/input-or-directory --db wolfe.lance
-cargo run -- --path /path/to/input-or-directory --low-memory --db wolfe.lance
-cargo run -- --path /path/to/input-or-directory --low-memory --qwen-max-memory 6000 --db wolfe.lance
+wolfe --path ~/Documents                      # index a file or directory
+wolfe --search "error handling in rust"       # search
+wolfe --search-file photo.jpg                 # search by example
+wolfe --path ~/Documents --watch              # keep the index up to date
 ```
 
-Pre-download model caches:
+Indexing again only processes files that have changed. More examples:
 
 ```bash
-cargo run -- --download-models
+wolfe --search "invoice from the plumber" --ext pdf --after 2026-01-01
+wolfe --search "a dog barking" --modality audio --under ~/Videos
+wolfe --search "quarterly numbers" --range 10:20 --json
+wolfe --path ~/Projects --ignore node_modules --ignore target --ignore '*.log'
 ```
 
-Search:
+Results are printed as tab-separated path, file name, kind of content, position, text and similarity, or as JSON.
+Files inside archives and e-mails appear as `/home/me/mail.zip!/letter.txt`.
+
+### Options
+
+| Option | |
+|---|---|
+| `-p, --path PATH` | Index a file, or a directory and everything below it |
+| `--search TEXT` | Search for content matching a description |
+| `--search-file FILE` | Search for content similar to a file |
+| `--mcp`, `--mcp-http ADDRESS:PORT` | Serve agents, see below |
+| `--remove PATH` | Remove a file or directory from the index |
+| `--status` | Show what is in the index |
+| `--download-models` | Download the models and exit |
+| `--db PATH` | Where the index is kept (default `wolfe.lance`, or `WOLFE_DB`) |
+| `--device DEVICE` | `auto`, `cpu`, `cuda` or `cuda:N` |
+| `--low-memory` | Use less GPU memory by running speech recognition on the CPU |
+| `--ignore NAME\|PATH`, `--ignore-file FILE` | Leave out names (wildcards allowed) or paths |
+| `--watch`, `--reindex`, `--prune`, `--jobs N` | With `--path`: follow changes; redo unchanged files; forget deleted files; files read at once |
+| `--limit N`, `--range START:END`, `--one-per-file`, `--json` | Which results to show, and how |
+| `--under PATH`, `--ext EXT`, `--modality KIND`, `--after DATE`, `--before DATE` | Restrict the search |
+| `--task TASK` | `retrieval`, `code`, `question-answering` or `text-matching` |
+
+## For AI agents (MCP)
+
+`wolfe --mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server on stdin and stdout. For
+Claude Code:
 
 ```bash
-cargo run -- --search "error handling in rust" --db wolfe.lance --limit 10
-cargo run -- --search "error handling in rust" --db wolfe.lance --range 10:20
-cargo run -- --search "error handling in rust" --db wolfe.lance --json
+claude mcp add wolfe -- wolfe --mcp --db ~/wolfe.lance --allow-root ~/Documents
 ```
 
-Watch for changes:
+For clients with a configuration file:
+
+```json
+{
+  "mcpServers": {
+    "wolfe": {
+      "command": "wolfe",
+      "args": ["--mcp", "--db", "/home/me/wolfe.lance", "--allow-root", "/home/me/Documents"]
+    }
+  }
+}
+```
+
+| Tool | |
+|---|---|
+| `search` | Find content by description or by example, with filters |
+| `read_document` | Read the text stored for a file, transcripts included |
+| `list_files`, `list_formats`, `status` | See what is indexed and what can be |
+| `ingest`, `watch` | Index in the background, once or continuously |
+| `job_status`, `cancel_job` | Follow and stop background work |
+| `remove` | Forget a file or directory |
+| `download_models` | Fetch the models |
+
+- `--allow-root DIR` (repeatable) limits which files agents can have indexed or use as examples. Without it, they can
+  read whatever you can. Searches cover the whole index either way.
+- `--read-only` leaves out every tool that changes the index.
+- The models are loaded when first needed and freed after 10 minutes without use (`--idle-unload MINUTES`).
+
+To serve several agents, or a container, use HTTP:
 
 ```bash
-cargo run -- --path /path/to/input-or-directory --watch --db wolfe.lance
+export WOLFE_MCP_TOKEN=$(openssl rand -hex 32)
+wolfe --mcp-http 127.0.0.1:8000 --db ~/wolfe.lance --allow-root ~/Documents
+claude mcp add --transport http wolfe http://127.0.0.1:8000/mcp --header "Authorization: Bearer $WOLFE_MCP_TOKEN"
 ```
 
-To force a device explicitly:
+The token is optional on a loopback address, but without one every user of the computer can use the server. On other
+addresses it is required. The connection is not encrypted, so put a TLS proxy in front of it on untrusted networks, and
+name the host clients use with `--allow-host`.
+
+## Supported files
+
+- **Text**: any UTF-8 file, and other encodings for known extensions such as `.txt` `.md` `.csv` `.json` `.xml` `.log`
+- **Documents**: `.pdf` `.epub` `.djvu` `.ps` `.eps` `.html`, and through LibreOffice `.doc(x)` `.xls(x)` `.ppt(x)`
+  `.odt` `.ods` `.odp` `.rtf` `.svg` `.vsd(x)` `.wpd` and many more
+- **Images**: `.avif` `.bmp` `.gif` `.heic` `.heif` `.jpg` `.png` `.psd` `.tif` `.webp`
+- **Audio**: `.aac` `.aiff` `.au` `.flac` `.m4a` `.mp3` `.ogg` `.opus` `.wav` `.wma`
+- **Video**: `.3gp` `.avi` `.m2ts` `.m4v` `.mkv` `.mov` `.mp4` `.mpg` `.ts` `.webm`
+- **3D**: `.3ds` `.glb` `.gltf` `.obj` `.ply` `.stl` `.vtk` and its relatives, `.wrl` `.x3d`
+- **Archives and comics**: `.zip` `.tar` (plain, gz, bz2, xz) `.7z` `.rar` `.cbz` `.cbr` `.cb7` `.cbt`
+- **E-mail**: `.eml` `.mbox`, with attachments
+- **Data**: `.sqlite` `.sqlite3` `.db3` `.ipynb`
+
+The full list is in [`formats.rs`](crates/wolfe-extract/src/formats.rs).
+
+## Coming from an earlier version
+
+- **Indexes have to be rebuilt.** Vectors of the old model mean nothing to the new one. Wolfe recognises an old index
+  and leaves it alone; move or delete it, or choose another `--db`.
+- The Python environment is no longer used and can be deleted.
+- `--python`, `--script`, `--translate`, `--qwen-max-memory` and `--device mps` are gone. Music is no longer described
+  in words: it is embedded as sound, so searching for "slow piano" compares with the music itself.
+- Transcription covers 25 European languages. Whisper knew more, such as Japanese and Arabic.
+- Documents can no longer make LibreOffice fetch linked pictures from the web.
+
+## Development
 
 ```bash
-cargo run -- --path /path/to/input-or-directory --device cuda
+cargo test --workspace                           # without models
+cargo test --workspace --release -- --ignored    # with models
 ```
 
-CAD / 3D ingest example:
-
-```bash
-cargo run -- --path /path/to/cad-or-3d-directory --db wolfe.lance
-```
-
-CAD / 3D ingest with watch mode:
-
-```bash
-cargo run -- --path /path/to/cad-or-3d-directory --watch --db wolfe.lance
-```
-
-Archive ingest example:
-
-```bash
-cargo run -- --path /path/to/archive-or-directory --db wolfe.lance
-```
-
-Document ingestion for LibreOffice-supported formats requires `soffice` (LibreOffice) to be available on `PATH`. WordPerfect files are routed through this path when LibreOffice has writerperfect/libwpd support available.
-
-Video ingestion requires `ffmpeg` and `ffprobe` to be available on `PATH`.
-
-CAD ingestion requires `f3d` to be available on `PATH` with an offscreen rendering backend capable of writing `--output` images. Wolfe extracts text metadata from `f3d --no-render --verbose=debug` output and renders centered orthographic views from the front, back, left, right, top, bottom, and isometric directions. The isometric render uses a corner-facing camera aimed toward the model center. If F3D is installed but cannot render offscreen on your machine, CAD files will fail ingest with an F3D backend error.
-
-Archive ingestion for `.zip`, `.tar`, `.tgz`, `.tbz2`, `.txz`, and `.cbz` uses Python’s built-in archive support. `.7z` requires `7z` on `PATH`, and `.cbr` uses `unrar` when available or falls back to `7z`.
-
-Music characterization runs when YAMNet flags audio as music. Wolfe sends the audio to Qwen Omni and stores the response as additional audio-derived text chunks for search. The prompt used is:
-
-```text
-Fill out this profile about the music you hear. Be thorough.
-
-Instrumentation/Vocals: ""
-Soundscape: ""
-Mood: ""
-Genre: ""
-Style: ""
-Description: ""
-Comment: ""
-Progression: ""
-Similar works: ""
-
-(Progression means how the song evolves or if there are notable changes or moments.)
-```
-
-### CLI Options
-
-- `-p, --path PATH`: File or directory to embed recursively (conflicts with `--search`).
-- `--search TEXT`: Query string to vectorize and search semantically (conflicts with `--path`).
-- `--task TASK`: Embedding task name (default: `retrieval`).
-- `--db PATH`: Path to the Lance table directory (default: `wolfe.lance`).
-- `--python PATH`: Path to the Python interpreter (default: `python3`).
-- `--device DEVICE`: Execution device (`auto`, `cpu`, `cuda`, `mps`) (default: `auto`).
-- `--script PATH`: Path to the embedding helper script (default: `scripts/embed.py`).
-- `--limit N`: Maximum number of search results to return (default: `10`).
-- `--range START:END`: Return a subset of search results (0-based, end-exclusive).
-- `--json`: Emit search results as a JSON array instead of tab-separated text.
-- `--translate`: For non-English audio, run a second Whisper pass forced to English.
-- `--low-memory`: Keep only one large PyTorch model in VRAM at a time during ingest and force YAMNet onto CPU.
-- `--qwen-max-memory MB`: Cap Qwen's GPU usage (MB) when `device_map=auto` is used; lower values offload more to CPU.
-- `--ignore PATH`: File or directory name/path to ignore (repeatable).
-- `--ignore-file FILE`: File containing newline-separated ignore entries.
-- `--watch`: Watch for changes and keep the index up to date (requires `--path`).
-- `--download-models`: Pre-download Jina, Whisper, Qwen, and YAMNet into their normal cache directories and exit.
-
-Format notes for the CLI:
-
-- There are no extra flags for archives, email, notebooks, or SQLite files; they are detected by extension and routed through the worker automatically.
-- `--path` can point at a single archive, mailbox, notebook, database, or a directory containing any mix of supported formats.
-- `--watch` re-runs ingest when supported source files change on disk. For archives, that means the archive file itself changing, not files previously extracted into a temp directory.
-- `--ignore` and `--ignore-file` apply before recursive archive expansion, so ignored archives are skipped entirely.
-- `--device` affects PyTorch model execution. `--low-memory` also changes the audio path by forcing YAMNet onto CPU; neither flag changes MuPDF extraction, SQLite reads, archive unpacking, or F3D rendering behavior.
-- Archive members and email attachments are stored under virtual source paths in the index using a `container!/member/path` style path so search results still point back to the containing file.
-
-## Setup
-
-I would like for Wolfe to be implemented in pure Rust, but currently running the Jina Embeddings V4 model requires the use of a Python wrapper. Please file a PR or reach out if you know of a way to improve this. Until then:
-
-### Create a Python venv and install deps
-
-```bash
-python3.11 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install pcre2
-python -m pip install "transformers>=4.57,<5" pillow peft requests pymupdf numpy scipy soundfile tensorflow tensorflow-hub --no-build-isolation
-```
-
-Install F3D separately and ensure `f3d` is on `PATH` for CAD / 3D ingest.
-
-Install `7z` if you want `.7z` or `.cbr` archive support. Install `unrar` if you want native `.cbr` extraction without the `7z` fallback.
-
-Install a PyTorch build that matches your hardware:
-
-- CPU fallback:
-
-```bash
-python -m pip install torch torchvision
-```
-
-- NVIDIA CUDA:
-
-```bash
-python -m pip install --no-cache-dir torch==2.11.0 torchvision==0.26.0 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cu128
-```
-
-- Apple Silicon:
-
-```bash
-python -m pip install torch torchvision
-```
-
-The helper defaults to `--device auto`, which prefers CUDA, then MPS, then CPU.
-
-Jina, Whisper, and Qwen are downloaded and cached automatically through Hugging Face the first time they are needed. YAMNet is downloaded and cached automatically through TensorFlow Hub. You can also pre-warm those caches with `cargo run -- --download-models`.
-
-### Workaround for pcre
-
-Set up this wrapper for pcre2 as pcre in the .venv
-
-```Python
-python - <<'PY'
-import site
-from pathlib import Path
-
-site_dir = next(p for p in site.getsitepackages() if "site-packages" in p)
-shim = Path(site_dir) / "pcre.py"
-shim.write_text("from pcre2 import *\n")
-print("Wrote shim:", shim)
-PY
-```
-
-### Model caches
-
-Wolfe uses the default library caches unless you override them with environment variables:
-
-- Hugging Face: typically `~/.cache/huggingface/hub`
-- TensorFlow Hub: typically `/tmp/tfhub_modules`
-
-### Todo
-
-- implement semantic boundary detection (sliding window?, llm based?)
-- implement multi-threaded pdf decomposition and raster rust-side
-- implement multi-threaded video decomposition rust-side
-- implement multi-threaded document decomposition for LibreOffice, MS Office rust-side
+| Crate | |
+|---|---|
+| `wolfe` | Index, ingest, watch, search, command line, MCP server |
+| `crates/wolfe-extract` | Takes files apart |
+| `crates/wolfe-audio` | Speech recognition and sound events |
+| `crates/embeddinggemma2` | EmbeddingGemma 2 on CPU and CUDA ([vendored](crates/embeddinggemma2/README.md)) |
