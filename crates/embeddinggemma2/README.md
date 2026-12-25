@@ -17,3 +17,5 @@ Changes made for Wolfe:
 Checked on an RTX 3090 Ti (driver 580) with upstream's parity suite, 91 of 91 checks passing in both
 fp32 and bf16 with only the CUDA 12.9 libraries available, and again with only CUDA 13.0. Every
 driver, cuBLAS and NVRTC function the crate calls exists in CUDA 12.0.
+- Kernels are compiled to a binary for the GPU at hand instead of PTX, so that drivers older than the
+  installed CUDA minor version accept them. PTX remains the fallback.

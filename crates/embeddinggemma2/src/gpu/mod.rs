@@ -22,7 +22,7 @@ pub mod vision;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use cudarc::cublas::{CudaBlas, Gemm, GemmConfig, StridedBatchedConfig, sys as cublas_sys};
 use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, CudaView, DevicePtr, DevicePtrMut, LaunchConfig, PushKernelArg};
-use cudarc::nvrtc::{CompileOptions, compile_ptx_with_opts};
+use cudarc::nvrtc::{CompileOptions, Ptx, compile_ptx_with_opts, result as nvrtc, sys as nvrtc_sys};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::backend::Precision;
@@ -276,6 +276,25 @@ fn launch_1d(n: usize) -> LaunchConfig {
     LaunchConfig { grid_dim: ((n as u64).div_ceil(threads as u64) as u32, 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 }
 }
 
+/// Compile kernels to machine code for one GPU architecture, such as `sm_86`.
+fn compile_binary(src: &str, arch: &str) -> Result<Vec<u8>> {
+    let src = std::ffi::CString::new(src)?;
+    let program = nvrtc::create_program(&src, None).map_err(|e| anyhow!("{e:?}"))?;
+    // SAFETY: `program` is valid until it is destroyed below, and the buffer has the size NVRTC asked for.
+    unsafe {
+        let binary = (|| {
+            nvrtc::compile_program(program, &[format!("--gpu-architecture={arch}"), CXX_STD.into()])?;
+            let mut size = 0;
+            nvrtc_sys::nvrtcGetCUBINSize(program, &mut size).result()?;
+            let mut binary = vec![0u8; size];
+            nvrtc_sys::nvrtcGetCUBIN(program, binary.as_mut_ptr().cast()).result()?;
+            Ok(binary)
+        })();
+        let _ = nvrtc::destroy_program(program);
+        binary.map_err(|e: nvrtc::NvrtcError| anyhow!("{e:?}"))
+    }
+}
+
 impl Gpu {
     /// Open CUDA device `ordinal` with the given GEMM [`Precision`].
     pub fn new(ordinal: usize, precision: Precision) -> Result<Self> {
@@ -296,13 +315,20 @@ impl Gpu {
         ensure!(st == cublas_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS, "cublasSetMathMode failed: {st:?}");
 
         let bf16 = precision == Precision::Bf16;
-        let ptx = if bf16 {
-            let src = format!("#define EG_BF16\n#define FLASH_D512_BK {FLASH_D512_BK}\n{KERNELS}\n{KERNELS_SM80}");
-            compile_ptx_with_opts(src, CompileOptions { use_fast_math: Some(false), arch: Some("compute_80"), options: vec![CXX_STD.into()], ..Default::default() })
+        let (src, minimum) = if bf16 {
+            (format!("#define EG_BF16\n#define FLASH_D512_BK {FLASH_D512_BK}\n{KERNELS}\n{KERNELS_SM80}"), Some("compute_80"))
         } else {
-            compile_ptx_with_opts(KERNELS, CompileOptions { use_fast_math: Some(false), options: vec![CXX_STD.into()], ..Default::default() })
-        }
-        .map_err(|e| anyhow!("NVRTC failed to compile the kernels: {e:?}"))?;
+            (KERNELS.to_string(), None)
+        };
+        // A binary for this very GPU loads with any driver of the same major version. PTX does not: a
+        // driver refuses PTX from a newer NVRTC. It is the fallback for GPUs that NVRTC does not know.
+        let ptx = match compile_binary(&src, &format!("sm_{major}{minor}")) {
+            Ok(binary) => Ptx::from_binary(binary),
+            Err(_) => {
+                compile_ptx_with_opts(src, CompileOptions { use_fast_math: Some(false), arch: minimum, options: vec![CXX_STD.into()], ..Default::default() })
+                    .map_err(|e| anyhow!("NVRTC failed to compile the kernels: {e:?}"))?
+            }
+        };
         let module = ctx.load_module(ptx).map_err(|e| anyhow!("loading kernels: {e:?}"))?;
         let f = |name: &str| module.load_function(name).map_err(|e| anyhow!("kernel {name}: {e:?}"));
         let packed = |prefix: &str| -> Result<PackedKernels> {
