@@ -20,6 +20,7 @@ embeddinggemma2 = { path = "crates/embeddinggemma2" }
 futures = "0.3"
 globset = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
+libc = "0.2"
 lancedb = { version = "0.27", default-features = false }
 notify = "9"
 rmcp = { version = "3.17", default-features = false, features = ["base64", "macros", "server", "transport-io", "transport-streamable-http-server"] }

@@ -13391,6 +13391,7 @@ dependencies = [
  "globset",
  "image",
  "lancedb",
+ "libc",
  "notify",
  "rmcp",
  "serde",

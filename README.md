@@ -59,7 +59,7 @@ These programs are used if they are on `PATH`; without one, only its formats can
 |---|---|
 | LibreOffice (`soffice`) | office documents |
 | `ffmpeg`, `ffprobe` | audio, video, and AVIF, HEIC and PSD pictures |
-| [F3D](https://f3d.app) (`f3d`) | 3D models |
+| [F3D](https://f3d.app) 3 or newer (`f3d`) | 3D models |
 | `unrar` or `7z` | `.rar`, `.cbr` |
 | `ddjvu` (DjVuLibre) | DjVu |
 | `ps2pdf` (Ghostscript) | PostScript |
@@ -69,7 +69,8 @@ These programs are used if they are on `PATH`; without one, only its formats can
 With an NVIDIA GPU, Wolfe uses it automatically; otherwise it runs on the CPU, more slowly. The same binary works
 with **CUDA 12** and **CUDA 13**. Only two libraries of the toolkit are needed at run time, and none at build time:
 cuBLAS (`libcublas`, `libcublasLt`) and NVRTC (`libnvrtc`, `libnvrtc-builtins`). CUDA 13 needs driver 580 or newer.
-Speech recognition uses Vulkan, which is part of the graphics driver.
+Speech recognition uses Vulkan, which is part of the graphics driver. It has to be tuned for your GPU once, which takes
+several minutes of running time. That happens in the background, with the CPU doing the work until then.
 
 ## Use
 

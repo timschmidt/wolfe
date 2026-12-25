@@ -1,7 +1,6 @@
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -165,32 +164,37 @@ fn parse_modality(text: &str) -> Result<String, String> {
     if known.contains(&text) { Ok(text.into()) } else { Err(format!("expected one of {}", known.join(", "))) }
 }
 
-fn main() -> ExitCode {
+fn main() -> std::process::ExitCode {
     let args = Args::parse();
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(err) => {
             eprintln!("error: {err}");
-            return ExitCode::FAILURE;
+            return std::process::ExitCode::FAILURE;
         }
     };
     let result = runtime.block_on(run(args));
     // Do not wait for blocking work that was cancelled, such as a long document conversion.
     runtime.shutdown_background();
-    match result {
+    let code = match result {
         Ok(code) => code,
         Err(err) => {
             eprintln!("error: {err:#}");
-            ExitCode::FAILURE
+            1
         }
-    }
+    };
+    let _ = std::io::stdout().flush();
+    // The GPU may still be being prepared in the background. A normal exit would unload the
+    // graphics driver under that thread, which crashes. Nothing is left to clean up.
+    // SAFETY: ends the process without running any more code.
+    unsafe { libc::_exit(code) }
 }
 
-async fn run(args: Args) -> Result<ExitCode> {
+async fn run(args: Args) -> Result<i32> {
     if args.download_models {
         let dirs = tokio::task::spawn_blocking(models::ensure_models).await??;
         eprintln!("models ready:\n  {}\n  {}\n  {}", dirs.embedder.display(), dirs.speech.display(), dirs.sounds.display());
-        return Ok(ExitCode::SUCCESS);
+        return Ok(0);
     }
 
     let mut ignore = args.ignore.clone();
@@ -208,7 +212,7 @@ async fn run(args: Args) -> Result<ExitCode> {
         let removed = store.remove(path.to_str().context("the path is not valid UTF-8")?).await?;
         store.compact().await;
         println!("{}", serde_json::json!({ "records_removed": removed }));
-        return Ok(ExitCode::SUCCESS);
+        return Ok(0);
     }
     if args.status {
         let files = store.files(&Filter::default()).await?;
@@ -218,7 +222,7 @@ async fn run(args: Args) -> Result<ExitCode> {
         }
         let status = serde_json::json!({ "db": store.path(), "files": files.len(), "records": records });
         println!("{status}");
-        return Ok(ExitCode::SUCCESS);
+        return Ok(0);
     }
     if args.mcp || args.mcp_http.is_some() {
         let options = McpOptions {
@@ -235,7 +239,7 @@ async fn run(args: Args) -> Result<ExitCode> {
             }
             None => serve_stdio(server).await?,
         }
-        return Ok(ExitCode::SUCCESS);
+        return Ok(0);
     }
 
     let query = match (args.search, args.search_file) {
@@ -255,7 +259,7 @@ async fn run(args: Args) -> Result<ExitCode> {
     let request =
         SearchRequest { query, task: args.task, filter, offset: start, limit: end - start, one_per_file: args.one_per_file };
     print_hits(&search(&store, &engine, request).await?, args.json)?;
-    Ok(ExitCode::SUCCESS)
+    Ok(0)
 }
 
 async fn index(
@@ -264,7 +268,7 @@ async fn index(
     store: &Store,
     engine: &Arc<EngineSlot>,
     rules: IgnoreRules,
-) -> Result<ExitCode> {
+) -> Result<i32> {
     let root = std::fs::canonicalize(path).with_context(|| format!("cannot open {}", path.display()))?;
     let mut options = IngestOptions { reindex: args.reindex, prune: args.prune, ..Default::default() };
     if let Some(jobs) = args.jobs {
@@ -290,7 +294,7 @@ async fn index(
     let summary = progress.summary();
     println!("{}", serde_json::json!({ "db": store.path(), "summary": summary }));
     let failed = summary.failed > 0 || (progress.is_cancelled() && !args.watch);
-    Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+    Ok(i32::from(failed))
 }
 
 fn print_hits(hits: &[Hit], json: bool) -> Result<()> {
