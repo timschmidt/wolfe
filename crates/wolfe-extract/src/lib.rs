@@ -10,7 +10,25 @@ use std::sync::Arc;
 use anyhow::Result;
 pub use image::RgbImage;
 
+pub mod chunk;
 pub mod formats;
+
+mod archive;
+mod convert;
+mod documents;
+mod epub;
+mod html;
+mod mail;
+mod media;
+mod model3d;
+mod pdf;
+mod pictures;
+mod proc;
+#[cfg(test)]
+mod tests;
+mod walk;
+
+pub use convert::OfficeProfiles;
 
 /// Sample rate of every [`Payload::Audio`] and of everything passed to a [`Listener`].
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -141,17 +159,30 @@ pub struct Extractor {
     pub listener: Option<Arc<dyn Listener>>,
     /// Most bytes one archive may expand to, nested archives included.
     pub max_expanded_bytes: u64,
+    /// LibreOffice profiles, kept for reuse; shared by clones and deleted with the last one.
+    pub office_profiles: OfficeProfiles,
 }
 
 impl Default for Extractor {
     fn default() -> Self {
-        Self { listener: None, max_expanded_bytes: 16 << 30 }
+        Self { listener: None, max_expanded_bytes: 16 << 30, office_profiles: OfficeProfiles::default() }
     }
 }
 
 impl Extractor {
-    /// Decompose `path`, pushing everything found into `sink`.
-    pub fn extract(&self, _path: &Path, _sink: &mut dyn Sink) -> Result<Outcome> {
-        Ok(Outcome::Unsupported)
+    /// Decompose `path`, pushing everything found into `sink`. Can be called from several threads
+    /// at once. On an error, items may already have been sent.
+    pub fn extract(&self, path: &Path, sink: &mut dyn Sink) -> Result<Outcome> {
+        walk::Walk::new(self, sink).run(path)
     }
+}
+
+/// Decode a picture file to RGB, upright and on a white background. Used for image queries.
+pub fn load_image(path: &Path) -> Result<RgbImage> {
+    pictures::load(&std::path::absolute(path)?)
+}
+
+/// Decode the first [`MAX_SEGMENT_SECONDS`] seconds of a recording. Used for audio queries.
+pub fn load_audio_start(path: &Path) -> Result<Vec<f32>> {
+    media::start_of(&std::path::absolute(path)?)
 }
