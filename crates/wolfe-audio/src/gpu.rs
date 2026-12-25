@@ -11,15 +11,25 @@ pub(crate) fn prepare() -> Result<()> {
     // the user happens to be in. Use their cache directory instead.
     let mut config = CubeClRuntimeConfig::default();
     config.environment.path = CacheConfig::Global;
-    if !CacheConfig::Global.root().exists() {
-        eprintln!(
-            "speech recognition: preparing the GPU, which takes a few minutes the first time \
-             (kept in {})",
-            CacheConfig::Global.root().display()
-        );
-    }
     CubeClRuntimeConfig::try_set(config.override_from_env());
     Ok(())
+}
+
+/// Left in burn's cache once its kernels are tuned for this GPU.
+fn marker() -> std::path::PathBuf {
+    CacheConfig::Global.root().join("wolfe-speech-tuned")
+}
+
+/// Whether speech recognition has run on this GPU before. The first time, burn spends minutes
+/// finding its fastest kernels.
+pub(crate) fn is_tuned() -> bool {
+    marker().exists()
+}
+
+pub(crate) fn set_tuned() {
+    // If this fails, the tuning is only repeated, and mostly answered from burn's own cache.
+    let _ = std::fs::create_dir_all(CacheConfig::Global.root());
+    let _ = std::fs::write(marker(), "");
 }
 
 /// burn keeps the memory of dropped tensors for later use. Return it to the driver.

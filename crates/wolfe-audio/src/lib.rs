@@ -5,7 +5,9 @@
 //! CUDA version is installed, or none.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+#[cfg(feature = "vulkan")]
+use std::sync::Arc;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use anyhow::{Result, ensure};
 
@@ -47,6 +49,21 @@ pub struct Ears {
     device: AudioDevice,
     yamnet: OnceLock<Yamnet>,
     speech: Mutex<Option<Speech>>,
+    /// The GPU model, once a background thread has got it ready.
+    #[cfg(feature = "vulkan")]
+    tuned: Arc<Mutex<Tuning>>,
+}
+
+/// Preparing the GPU for the first time takes minutes. The CPU does the work until that is done.
+#[cfg(feature = "vulkan")]
+#[derive(Default)]
+enum Tuning {
+    #[default]
+    NotStarted,
+    Running,
+    Ready(Box<Speech>),
+    /// Finished, or not possible.
+    Over,
 }
 
 impl Ears {
@@ -78,6 +95,8 @@ impl Ears {
             device,
             yamnet: OnceLock::new(),
             speech: Mutex::new(None),
+            #[cfg(feature = "vulkan")]
+            tuned: Default::default(),
         })
     }
 
@@ -104,6 +123,8 @@ impl Ears {
     /// Recognise speech without checking first whether there is any.
     pub fn transcribe(&self, samples: &[f32]) -> Result<String> {
         let mut speech = self.speech();
+        #[cfg(feature = "vulkan")]
+        self.tune_in_background(&mut speech)?;
         if speech.is_none() {
             *speech = Some(Speech::load(&self.parakeet_dir, self.device)?);
         }
@@ -123,10 +144,65 @@ impl Ears {
         }
     }
 
+    /// On the first ever use of a GPU, keep `speech` on the CPU until the GPU is ready.
+    #[cfg(feature = "vulkan")]
+    fn tune_in_background(&self, speech: &mut Option<Speech>) -> Result<()> {
+        let mut tuning = self.tuned.lock().unwrap_or_else(PoisonError::into_inner);
+        match std::mem::replace(&mut *tuning, Tuning::Over) {
+            Tuning::NotStarted if self.device == AudioDevice::Auto && speech.is_none() && !gpu::is_tuned() => {
+                *speech = Some(Speech::load(&self.parakeet_dir, AudioDevice::Cpu)?);
+                *tuning = Tuning::Running;
+                let (dir, tuned) = (self.parakeet_dir.clone(), self.tuned.clone());
+                std::thread::Builder::new().name("wolfe-tune".into()).spawn(move || {
+                    let ready = Speech::load(&dir, AudioDevice::Cuda).and_then(|mut model| {
+                        eprintln!(
+                            "speech recognition: preparing the GPU in the background, which takes a few minutes \
+                             the first time; using the CPU until then"
+                        );
+                        // A second of quiet noise; it is padded to full length like everything else.
+                        let noise: Vec<f32> =
+                            (0..SAMPLE_RATE).map(|i| ((i * 7919) % 1000) as f32 * 1e-6).collect();
+                        model.transcribe(&noise)?;
+                        Ok(model)
+                    });
+                    let outcome = match ready {
+                        Ok(model) => {
+                            gpu::set_tuned();
+                            if Arc::strong_count(&tuned) == 1 {
+                                // Nobody is waiting any more.
+                                model.unload();
+                                return;
+                            }
+                            Tuning::Ready(Box::new(model))
+                        }
+                        Err(e) => {
+                            eprintln!("speech recognition: no usable GPU ({e:#}); using the CPU");
+                            Tuning::Over
+                        }
+                    };
+                    *tuned.lock().unwrap_or_else(PoisonError::into_inner) = outcome;
+                })?;
+            }
+            Tuning::Running => *tuning = Tuning::Running,
+            Tuning::Ready(model) => *speech = Some(*model),
+            Tuning::NotStarted | Tuning::Over => {}
+        }
+        Ok(())
+    }
+
     /// Free the speech model; it is loaded again when next needed.
     pub fn unload(&self) {
         if let Some(speech) = self.speech().take() {
             speech.unload();
+        }
+        #[cfg(feature = "vulkan")]
+        {
+            let mut tuning = self.tuned.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Tuning::Ready(_) = &*tuning
+                && let Tuning::Ready(model) = std::mem::replace(&mut *tuning, Tuning::Over)
+            {
+                model.unload();
+            }
         }
     }
 
@@ -151,6 +227,13 @@ impl Ears {
         }
         let yamnet = Yamnet::load(&self.yamnet_dir)?;
         Ok(self.yamnet.get_or_init(|| yamnet))
+    }
+}
+
+impl Drop for Ears {
+    fn drop(&mut self) {
+        // Dropping the model alone would leave its GPU memory with burn.
+        self.unload();
     }
 }
 
