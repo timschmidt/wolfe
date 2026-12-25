@@ -2007,3 +2007,15 @@ pub fn try_open(ordinal: usize, precision: Precision) -> Result<Gpu> {
     }
 }
 
+/// Give memory of dropped models back to the system. Freed buffers otherwise stay in the driver's
+/// memory pool, because cuBLAS keeps the device's context open for as long as the process runs.
+pub fn release_unused_memory(ordinal: usize) -> Result<()> {
+    use cudarc::driver::result;
+    let ctx = CudaContext::new(ordinal).map_err(|e| anyhow!("{e:?}"))?;
+    ctx.synchronize().map_err(|e| anyhow!("{e:?}"))?;
+    // SAFETY: only memory that nothing uses leaves the pool.
+    unsafe {
+        let pool = result::device::get_default_mem_pool(ctx.cu_device()).map_err(|e| anyhow!("{e:?}"))?;
+        result::mem_pool::trim_to(pool, 0).map_err(|e| anyhow!("{e:?}"))
+    }
+}

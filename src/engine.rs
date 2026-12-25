@@ -78,6 +78,8 @@ pub struct Engine {
     model: EmbeddingGemma2,
     device: Device,
     ears: Ears,
+    /// Last, so that it is dropped after everything that uses memory.
+    _memory: FreedMemory,
 }
 
 impl Engine {
@@ -95,7 +97,7 @@ impl Engine {
             _ => AudioDevice::Auto,
         };
         let ears = Ears::new(&dirs.sounds, &dirs.speech, audio_device)?;
-        Ok(Self { model, device, ears })
+        Ok(Self { model, device, ears, _memory: FreedMemory(device) })
     }
 
     pub fn device(&self) -> String {
@@ -154,6 +156,24 @@ impl Engine {
             (None, Err(err)) => Err(err),
             (None, Ok(Outcome::Unsupported)) => bail!("{} is not a supported format", path.display()),
             (None, Ok(Outcome::Extracted)) => bail!("{} has no content to search by", path.display()),
+        }
+    }
+}
+
+/// Returns the memory of a dropped engine to the system.
+struct FreedMemory(Device);
+
+impl Drop for FreedMemory {
+    fn drop(&mut self) {
+        if let Device::Cuda { ordinal, .. } = self.0 {
+            // A lost GPU has nothing to give back.
+            let _ = embeddinggemma2::gpu::release_unused_memory(ordinal);
+        }
+        // The C library also keeps gigabytes of freed memory for later.
+        // SAFETY: may be called at any time.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        unsafe {
+            libc::malloc_trim(0);
         }
     }
 }

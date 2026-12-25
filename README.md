@@ -149,6 +149,7 @@ For clients with a configuration file:
   read whatever you can. Searches cover the whole index either way.
 - `--read-only` leaves out every tool that changes the index.
 - The models are loaded when first needed and freed after 10 minutes without use (`--idle-unload MINUTES`).
+  About 0.5 GB of GPU memory stays in use until the server exits.
 
 To serve several agents, or a container, use HTTP:
 
