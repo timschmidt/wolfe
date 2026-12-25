@@ -1,5 +1,5 @@
 /target
 /.venv
-/scripts/__pycache__/
-/wolfe.lance
+__pycache__/
+*.lance
 .codex
