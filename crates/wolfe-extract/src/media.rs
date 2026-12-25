@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::io::{BufRead, Read};
+use std::io::{BufRead, ErrorKind, Read};
 use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc;
@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 use image::RgbImage;
 use serde_json::Value;
 
-use crate::proc::{self, Stream};
+use crate::proc::{self, Cancel, Stream};
 use crate::walk::{Walk, head, looks_like_text};
 use crate::{Heard, Item, MAX_SEGMENT_SECONDS, Modality, Payload, SAMPLE_RATE, Unit, chunk};
 
@@ -27,6 +27,11 @@ const CUE_TARGET: usize = 400;
 /// ...unless nothing is said for this many seconds.
 const CUE_GAP: f64 = 15.0;
 const TIMEOUT: Duration = Duration::from_secs(600);
+/// How long ffmpeg may be silent before it is considered stuck.
+const PATIENCE: Duration = Duration::from_secs(120);
+/// Longest time in a video without a picture, and how closely frames are looked at to fill such gaps.
+const MAX_GAP: f64 = 30.0;
+const GRID: f64 = 10.0;
 
 /// `path` as an ffmpeg input that cannot be mistaken for another protocol.
 pub fn input(path: &Path) -> OsString {
@@ -41,27 +46,55 @@ fn ffmpeg() -> Result<Command> {
     Ok(command)
 }
 
-struct Streams {
+/// Files that only name other files would make ffmpeg open those. It goes by content, not extension.
+pub fn refuse_playlists(path: &Path) -> Result<()> {
+    let start = head(path)?;
+    let start = start.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&start).trim_ascii_start();
+    let kinds: [&[u8]; 8] =
+        [b"ffconcat", b"#EXTM3U", b"[playlist]", b"<?xml", b"<MPD", b"<smil", b"v=0", b"[InternetShortcut]"];
+    if kinds.iter().any(|kind| start.len() >= kind.len() && start[..kind.len()].eq_ignore_ascii_case(kind)) {
+        bail!("this is a playlist, not a recording");
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub struct Streams {
     video: bool,
-    audio: bool,
+    audio: usize,
+    /// Second at which the sound starts.
+    audio_start: f64,
+    /// Seconds, if known.
+    duration: f64,
     /// Stream index, and whether it is text rather than pictures of text.
     subtitles: Vec<(u64, bool)>,
 }
 
-fn probe(path: &Path) -> Result<Streams> {
+fn probe(path: &Path, cancel: &Cancel) -> Result<Streams> {
+    let entries = "format=start_time,duration:stream=index,codec_type,codec_name,start_time:\
+                   stream_disposition=attached_pic";
     let output = proc::run(
         Command::new(proc::need("ffprobe", "video")?)
-            .args(["-v", "error", "-of", "json", "-show_entries"])
-            .args(["stream=index,codec_type,codec_name:stream_disposition=attached_pic", "-i"])
+            .args(["-v", "error", "-of", "json", "-show_entries", entries, "-i"])
             .arg(input(path)),
         TIMEOUT,
+        cancel,
     )?;
     let json: Value = serde_json::from_slice(&output.stdout).context("unexpected output from ffprobe")?;
-    let mut streams = Streams { video: false, audio: false, subtitles: Vec::new() };
+    let seconds = |value: &Value| value.as_str().and_then(|s| s.parse::<f64>().ok());
+    let mut streams = Streams { duration: seconds(&json["format"]["duration"]).unwrap_or(0.0), ..Default::default() };
     for stream in json["streams"].as_array().into_iter().flatten() {
         match stream["codec_type"].as_str() {
             Some("video") => streams.video |= stream["disposition"]["attached_pic"].as_u64() != Some(1),
-            Some("audio") => streams.audio = true,
+            Some("audio") => {
+                streams.audio += 1;
+                if streams.audio == 1
+                    && let (Some(own), Some(all)) =
+                        (seconds(&stream["start_time"]), seconds(&json["format"]["start_time"]))
+                {
+                    streams.audio_start = (own - all).max(0.0);
+                }
+            }
             Some("subtitle") => {
                 let codec = stream["codec_name"].as_str().unwrap_or_default();
                 let pictures = ["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub", "dvb_teletext"];
@@ -73,28 +106,32 @@ fn probe(path: &Path) -> Result<Streams> {
     Ok(streams)
 }
 
-fn decoder(path: &Path, extra: &[&str]) -> Result<Stream> {
-    Stream::start(
-        ffmpeg()?
-            .arg("-i")
-            .arg(input(path))
-            .args(["-map", "0:a:0"])
-            .args(extra)
-            // Start at zero even if the sound starts later than the picture.
-            .args(["-af", "aresample=first_pts=0", "-ac", "1", "-ar"])
-            .arg(SAMPLE_RATE.to_string())
-            .args(["-f", "f32le", "-"]),
-    )
+/// Decode the first audio track. Pauses in the timing are not filled in: a single wrong time could
+/// otherwise turn into days of silence.
+fn decoder(path: &Path, extra: &[&str], cancel: &Cancel) -> Result<Stream> {
+    refuse_playlists(path)?;
+    let mut command = ffmpeg()?;
+    command
+        .arg("-i")
+        .arg(input(path))
+        .args(["-map", "0:a:0"])
+        .args(extra)
+        .args(["-ac", "1", "-ar"])
+        .arg(SAMPLE_RATE.to_string())
+        .args(["-f", "f32le", "-"]);
+    Stream::start(&mut command, cancel, PATIENCE, |_| true)
 }
 
 /// Append samples until `buffer` holds `want`, or the sound ends.
 fn fill(from: &mut impl Read, buffer: &mut Vec<f32>, want: usize) -> Result<()> {
     let mut bytes = Vec::new();
-    from.take((want.saturating_sub(buffer.len()) * 4) as u64).read_to_end(&mut bytes)?;
+    // What came before an error is still good.
+    let result = from.take((want.saturating_sub(buffer.len()) * 4) as u64).read_to_end(&mut bytes);
     buffer.extend(bytes.as_chunks::<4>().0.iter().map(|b| {
         let sample = f32::from_le_bytes(*b);
         if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 }
     }));
+    result?;
     Ok(())
 }
 
@@ -115,7 +152,7 @@ fn quietest(samples: &[f32]) -> usize {
 }
 
 pub fn start_of(path: &Path) -> Result<Vec<f32>> {
-    let mut stream = decoder(path, &["-t", &MAX_SEGMENT_SECONDS.to_string()])?;
+    let mut stream = decoder(path, &["-t", &MAX_SEGMENT_SECONDS.to_string()], &Cancel::default())?;
     let mut samples = Vec::new();
     fill(&mut stream.stdout, &mut samples, MAX_SEGMENT)?;
     // Not `finish` otherwise: the program may still be waiting to write a last few samples.
@@ -174,17 +211,32 @@ fn clock(second: u64) -> String {
 }
 
 impl Walk<'_> {
+    /// An audio file.
     pub fn audio(&mut self, path: &Path, display: &str) -> Result<()> {
-        let mut stream = decoder(path, &[])?;
+        refuse_playlists(path)?;
+        // Not essential, and ffmpeg will explain better what is wrong with the file.
+        let streams = probe(path, &self.cancel).unwrap_or_default();
+        self.sound(path, display, &streams)
+    }
+
+    fn sound(&mut self, path: &Path, display: &str, streams: &Streams) -> Result<()> {
+        if streams.audio > 1 {
+            self.warn(display, format!("only the first of {} audio tracks is used", streams.audio));
+        }
+        let mut stream = decoder(path, &[], &self.cancel)?;
         let mut buffer = Vec::with_capacity(MAX_SEGMENT + MIN_SEGMENT);
         let mut position = 0usize;
         let mut transcript = Transcript::default();
         // Event name and the seconds at which it was heard.
         let mut events: Vec<(String, Vec<u64>)> = Vec::new();
         let mut deaf = 0u32;
+        let mut interrupted = Ok(());
         loop {
             // One second more than needed, so that no tiny scrap remains at the end.
-            fill(&mut stream.stdout, &mut buffer, MAX_SEGMENT + MIN_SEGMENT)?;
+            if interrupted.is_ok() {
+                interrupted = fill(&mut stream.stdout, &mut buffer, MAX_SEGMENT + MIN_SEGMENT);
+            }
+            self.check()?;
             if buffer.is_empty() {
                 break;
             }
@@ -192,7 +244,7 @@ impl Walk<'_> {
             let cut = if last { buffer.len() } else { quietest(&buffer[..MAX_SEGMENT]) };
             let mut samples: Vec<f32> = buffer.drain(..cut).collect();
             samples.resize(cut.max(MIN_SEGMENT), 0.0);
-            let second = (position / RATE) as u64;
+            let second = (streams.audio_start + position as f64 / RATE as f64) as u64;
             position += cut;
 
             let mut heard = Heard::default();
@@ -251,7 +303,7 @@ impl Walk<'_> {
             let text = format!("Sounds in {name}: {}", list.collect::<Vec<_>>().join("; "));
             self.text_at(display, Modality::AudioText, 0, Unit::Second, &text)?;
         }
-        let ended = stream.finish();
+        let ended = interrupted.and_then(|()| stream.finish());
         if position == 0 {
             ended?;
             bail!("there is no sound in this file");
@@ -261,16 +313,17 @@ impl Walk<'_> {
     }
 
     pub fn video(&mut self, path: &Path, display: &str) -> Result<()> {
-        let streams = match probe(path) {
+        refuse_playlists(path)?;
+        let streams = match probe(path, &self.cancel) {
             Ok(streams) => streams,
             Err(_) if looks_like_text(&head(path)?) => return self.text_file(path, display),
             Err(e) => return Err(e),
         };
         if !streams.video {
-            ensure!(streams.audio, "there is neither picture nor sound in this file");
-            return self.audio(path, display);
+            ensure!(streams.audio > 0, "there is neither picture nor sound in this file");
+            return self.sound(path, display, &streams);
         }
-        for (index, is_text) in streams.subtitles {
+        for &(index, is_text) in &streams.subtitles {
             if is_text {
                 let result = self.subtitles(path, display, index);
                 self.tolerate(display, result)?;
@@ -279,11 +332,11 @@ impl Walk<'_> {
             }
         }
         let mut heard = false;
-        if streams.audio {
-            let result = self.audio(path, display);
+        if streams.audio > 0 {
+            let result = self.sound(path, display, &streams);
             heard = self.tolerate(display, result)?;
         }
-        let result = self.keyframes(path, display);
+        let result = self.pictures(path, display, streams.duration);
         if heard { self.tolerate(display, result).map(|_| ()) } else { result }
     }
 
@@ -291,6 +344,7 @@ impl Walk<'_> {
         let output = proc::run(
             ffmpeg()?.arg("-i").arg(input(path)).arg("-map").arg(format!("0:{index}")).args(["-f", "webvtt", "-"]),
             TIMEOUT,
+            &self.cancel,
         )
         .context("reading subtitles")?;
         for (second, text) in join_cues(parse_vtt(&String::from_utf8_lossy(&output.stdout))) {
@@ -299,55 +353,109 @@ impl Walk<'_> {
         Ok(())
     }
 
-    fn keyframes(&mut self, path: &Path, display: &str) -> Result<()> {
-        if self.frames(path, display, true)? == 0 && self.frames(path, display, false)? == 0 {
+    /// Keyframes, which is where scenes usually start, and others where there are none for long.
+    fn pictures(&mut self, path: &Path, display: &str, duration: f64) -> Result<()> {
+        let mut times = Vec::new();
+        self.frames(path, display, Frames::Key, &mut |time| {
+            times.push(time);
+            true
+        })?;
+        if times.is_empty() && self.frames(path, display, Frames::First, &mut |_| true)? == 0 {
             bail!("no picture could be decoded");
+        }
+        let ends = times.iter().skip(1).copied().chain([duration]);
+        let gap = times.iter().copied().zip(ends).find(|(from, to)| to - from > MAX_GAP);
+        if let Some((from, _)) = gap {
+            // `times` is sorted; `last` is the latest picture so far.
+            let mut last = from;
+            self.frames(path, display, Frames::From(from), &mut |time| {
+                last = times.iter().copied().take_while(|t| *t <= time).fold(last, f64::max);
+                let wanted = time - last >= MAX_GAP - GRID;
+                if wanted {
+                    last = time;
+                }
+                wanted
+            })?;
         }
         Ok(())
     }
 
-    /// Send keyframes at least a second apart, or else just the first frame of any kind.
-    fn frames(&mut self, path: &Path, display: &str, keyframes: bool) -> Result<usize> {
+    /// Send the frames that `keep` accepts, given their time. Returns how many there were.
+    fn frames(
+        &mut self,
+        path: &Path,
+        display: &str,
+        which: Frames,
+        keep: &mut dyn FnMut(f64) -> bool,
+    ) -> Result<usize> {
         let mut command = Command::new(proc::need("ffmpeg", "video")?);
         // The times are printed by `showinfo`, which needs this log level.
         command.args(["-nostdin", "-hide_banner", "-nostats", "-v", "info"]);
-        if keyframes {
-            command.args(["-skip_frame", "nokey"]);
+        let mut start = 0.0;
+        let step = if matches!(which, Frames::From(_)) { GRID } else { 1.0 };
+        match which {
+            Frames::Key => drop(command.args(["-skip_frame", "nokey"])),
+            Frames::From(from) => {
+                start = from;
+                command.arg("-ss").arg(from.to_string());
+            }
+            Frames::First => {}
         }
         command.arg("-i").arg(input(path)).args(["-map", "0:V:0"]);
-        if !keyframes {
+        if matches!(which, Frames::First) {
             command.args(["-frames:v", "1"]);
         }
-        let filter = "select='isnan(prev_selected_t)+gte(t-prev_selected_t,1)',scale=iw*sar:ih,setsar=1,\
-                      scale=w='min(1280,iw)':h='min(1280,ih)':force_original_aspect_ratio=decrease,showinfo";
-        command.args(["-vf", filter, "-fps_mode", "passthrough", "-c:v", "ppm", "-f", "image2pipe", "-"]);
+        let filter = format!(
+            "select='isnan(prev_selected_t)+gte(t-prev_selected_t,{step})',scale=iw*sar:ih,setsar=1,\
+             scale=w='min(1280,iw)':h='min(1280,ih)':force_original_aspect_ratio=decrease,showinfo"
+        );
+        command.args(["-vf", &filter, "-fps_mode", "passthrough", "-c:v", "ppm", "-f", "image2pipe", "-"]);
 
         let (sender, times) = mpsc::channel();
-        let mut stream = Stream::start_with_stderr(&mut command, move |line| {
-            if let Some((_, rest)) = line.split_once(" pts_time:") {
+        let mut stream = Stream::start(&mut command, &self.cancel, PATIENCE, move |line| {
+            // Titles and the like are printed as well, but never at the start of a line.
+            let info = line.starts_with("[Parsed_showinfo_");
+            if info && let Some((_, rest)) = line.split_once(" pts_time:") {
                 let time = rest.split_whitespace().next().and_then(|t| t.parse::<f64>().ok());
                 let _ = sender.send(time);
             }
-            !line.contains("showinfo")
+            !info
         })?;
         let mut count = 0;
-        let mut second = 0;
-        while let Some(frame) = read_ppm(&mut stream.stdout)? {
+        let mut time = start;
+        let interrupted = loop {
+            let frame = match read_ppm(&mut stream.stdout) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(e),
+            };
             // The time is always printed before the frame is written.
-            if let Ok(Some(time)) = times.recv() {
-                second = time.max(0.0) as u64;
+            if let Ok(Some(t)) = times.recv() {
+                time = start + t.max(0.0);
             }
-            self.image(display, second, Unit::Second, String::new(), frame)?;
             count += 1;
-        }
-        let ended = stream.finish();
+            if keep(time) {
+                self.image(display, time as u64, Unit::Second, String::new(), frame)?;
+            }
+        };
+        let ended = interrupted.and_then(|()| stream.finish());
         if count > 0 {
             self.tolerate(display, ended)?;
-        } else if !keyframes {
+        } else if !matches!(which, Frames::Key) {
             ended?;
         }
+        self.check()?;
         Ok(count)
     }
+}
+
+enum Frames {
+    /// Keyframes at least a second apart.
+    Key,
+    /// Just the first frame of any kind.
+    First,
+    /// Frames every [`GRID`] seconds from this one on.
+    From(f64),
 }
 
 /// The next picture of a stream of binary PPMs as written by ffmpeg.
@@ -366,8 +474,9 @@ fn read_ppm(from: &mut impl BufRead) -> Result<Option<RgbImage>> {
     let (width, height): (u32, u32) = (width.parse()?, height.parse()?);
     ensure!(width <= 1 << 14 && height <= 1 << 14, "unexpected output from ffmpeg");
     let mut data = vec![0; width as usize * height as usize * 3];
-    if from.read_exact(&mut data).is_err() {
-        return Ok(None);
+    match from.read_exact(&mut data) {
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(None),
+        result => result?,
     }
     Ok(RgbImage::from_raw(width, height, data))
 }

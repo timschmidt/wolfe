@@ -1,16 +1,18 @@
 //! E-mail messages and mailboxes, with their attachments.
 
+use std::cell::Cell;
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{self, BufReader, Read};
 use std::path::Path;
+use std::rc::Rc;
 
 use anyhow::{Context, Result, bail};
 use mail_parser::mailbox::mbox::MessageIterator;
-use mail_parser::{AddressList, MessageParser, MessageRef, PartKind};
+use mail_parser::{AddressList, MessageParser, MessagePart, MessageRef, PartKind};
 
 use crate::formats::kind_of;
-use crate::walk::{Walk, member_path};
-use crate::{Modality, Unit, html};
+use crate::walk::{Walk, member_path, read_whole};
+use crate::{MAX_WHOLE_FILE, Modality, Unit, html};
 
 fn addresses(list: Option<AddressList<'_>>) -> String {
     let each = list.iter().flat_map(|l| l.mailboxes()).map(|m| match (m.name(), m.address()) {
@@ -35,15 +37,22 @@ fn readable(message: &MessageRef<'_>) -> String {
     header("Bcc", &addresses(message.bcc()));
     header("Date", &message.date().map(|d| d.to_string()).unwrap_or_default());
     header("Message-Id", message.message_id().unwrap_or_default());
-    for part in message.text_body() {
-        let Some(text) = part.text() else { continue };
-        out.push('\n');
-        match part.kind() {
-            PartKind::Html => out.push_str(&html::to_text(&text)),
-            _ => out.push_str(text.trim()),
+    let read = |parts: &mut dyn Iterator<Item = MessagePart<'_>>| {
+        let mut body = String::new();
+        for part in parts {
+            let Some(text) = part.text() else { continue };
+            match part.kind() {
+                PartKind::Html => body.push_str(&html::to_text(&text)),
+                _ => body.push_str(text.trim()),
+            }
+            body.push('\n');
         }
-        out.push('\n');
-    }
+        body
+    };
+    // Some senders only write "please use another program" in the plain version.
+    let (plain, html) = (read(&mut message.text_body()), read(&mut message.html_body()));
+    out.push('\n');
+    out.push_str(if html.len() > 2 * plain.len() + 200 { &html } else { &plain });
     out
 }
 
@@ -80,18 +89,36 @@ fn extension(kind: &str) -> &'static str {
     }
 }
 
+/// Fails when a single message is too large to be held in memory.
+struct OneMessage {
+    inner: File,
+    left: Rc<Cell<u64>>,
+}
+
+impl Read for OneMessage {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let left = self.left.get().checked_sub(n as u64);
+        self.left.set(left.ok_or_else(|| io::Error::other("a message is too large"))?);
+        Ok(n)
+    }
+}
+
 impl Walk<'_> {
     pub fn eml(&mut self, path: &Path, display: &str) -> Result<()> {
-        let data = std::fs::read(path)?;
+        let data = read_whole(path, MAX_WHOLE_FILE)?;
         let message = MessageParser::new().parse(&data).context("not an e-mail message")?;
         self.message(&message.root(), display, None)
     }
 
     pub fn mbox(&mut self, path: &Path, display: &str) -> Result<()> {
         let mut number = 0;
-        for raw in MessageIterator::new(BufReader::new(File::open(path)?)) {
+        let left = Rc::new(Cell::new(MAX_WHOLE_FILE));
+        let reader = OneMessage { inner: File::open(path)?, left: left.clone() };
+        for raw in MessageIterator::new(BufReader::new(reader)) {
+            left.set(MAX_WHOLE_FILE);
             // The iterator cannot continue after a read error.
-            let raw = raw.map_err(|e| anyhow::anyhow!("reading the mailbox: {e:?}"))?;
+            let raw = raw.map_err(|e| anyhow::anyhow!("reading the mailbox: {e}"))?;
             number += 1;
             match MessageParser::new().parse(raw.contents()) {
                 Some(message) => self.message(&message.root(), display, Some(number))?,
@@ -111,7 +138,14 @@ impl Walk<'_> {
             Some(number) => self.text_at(display, Modality::Text, number, Unit::Message, &text)?,
             None => self.text(display, Modality::Text, 0, &text)?,
         }
-        for (i, part) in message.attachments().enumerate() {
+        // Pictures shown between paragraphs count as part of the body, often of both versions.
+        let inline = message.text_body().chain(message.html_body()).filter(|part| !part.is_text());
+        let mut seen = Vec::new();
+        for (i, part) in inline.chain(message.attachments()).enumerate() {
+            if seen.contains(&part.id()) {
+                continue;
+            }
+            seen.push(part.id());
             let content_type = part.content_type();
             let kind = content_type.map_or(String::new(), |c| {
                 format!("{}/{}", c.ctype(), c.subtype().unwrap_or_default()).to_lowercase()

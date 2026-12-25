@@ -10,7 +10,7 @@ use roxmltree::{Document, ParsingOptions};
 
 use crate::documents::decode;
 use crate::walk::Walk;
-use crate::{Modality, Unit, html, pictures};
+use crate::{MAX_WHOLE_FILE, Modality, Unit, html, pictures};
 
 /// Smaller pictures are ornaments.
 const MIN_PICTURE: u32 = 100;
@@ -47,13 +47,17 @@ fn xml(text: &str) -> Result<Document<'_>> {
 
 impl Walk<'_> {
     fn zipped(&mut self, zip: &mut Zip, name: &str) -> Result<Vec<u8>> {
+        let limit = self.budget.min(MAX_WHOLE_FILE);
         let mut data = Vec::new();
         zip.by_name(name)
             .with_context(|| format!("{name} is missing"))?
-            .take(self.budget.saturating_add(1))
+            .take(limit + 1)
             .read_to_end(&mut data)
             .with_context(|| format!("reading {name}"))?;
         self.spend(data.len() as u64)?;
+        if data.len() as u64 > limit {
+            bail!("{name} is too large");
+        }
         Ok(data)
     }
 

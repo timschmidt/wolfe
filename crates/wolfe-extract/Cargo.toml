@@ -8,6 +8,7 @@ description = "Decomposes files into text, image and audio items for Wolfe"
 [dependencies]
 anyhow = "1"
 bzip2 = "0.6"
+calamine = "0.41"
 chardetng = "1"
 encoding_rs = "0.8"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
@@ -17,8 +18,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"] }
 mail-parser = "1"
 percent-encoding = "2"
+quick-xml = "0.42"
 roxmltree = "0.21"
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled", "hooks", "limits"] }
 serde_json = "1"
 sevenz-rust2 = { version = "0.30", default-features = false, features = ["bzip2", "deflate", "ppmd", "util"] }
 tar = { version = "0.4", default-features = false }

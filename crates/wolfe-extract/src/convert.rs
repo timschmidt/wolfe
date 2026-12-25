@@ -9,8 +9,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use tempfile::TempDir;
 
-use crate::proc;
+use crate::proc::{self, Cancel, at_most};
 use crate::walk::Walk;
+use crate::{MAX_WHOLE_FILE, Modality, Unit};
 
 const TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -52,17 +53,19 @@ impl OfficeProfiles {
     }
 }
 
-fn to_pdf(profiles: &OfficeProfiles, path: &Path, out: &Path) -> Result<PathBuf> {
+fn to_pdf(profiles: &OfficeProfiles, path: &Path, out: &Path, cancel: &Cancel) -> Result<PathBuf> {
     let soffice = proc::need("soffice", "documents other than PDF and text (install LibreOffice)")?;
     let profile = profiles.take()?;
     let url = proc::url_path(profile.path());
-    let output = proc::run(
+    let output = proc::run_watched(
         Command::new(soffice)
             .arg(format!("-env:UserInstallation=file://{url}"))
             .args(["--headless", "--norestore", "--nolockcheck", "--convert-to", "pdf", "--outdir"])
             .arg(out)
             .arg(path),
         TIMEOUT,
+        cancel,
+        at_most(MAX_WHOLE_FILE, out),
     )?;
     // Only reuse a profile that has just worked.
     let pdf = std::fs::read_dir(out)?
@@ -79,34 +82,59 @@ fn to_pdf(profiles: &OfficeProfiles, path: &Path, out: &Path) -> Result<PathBuf>
 }
 
 impl Walk<'_> {
+    /// Pictures of the pages, without their text.
+    pub fn office_pictures(&mut self, path: &Path, display: &str) -> Result<()> {
+        let out = tempfile::Builder::new().prefix("wolfe-pdf-").tempdir()?;
+        let pdf = to_pdf(&self.extractor.office_profiles, path, out.path(), &self.cancel)?;
+        self.pdf_pages(&pdf, display, false)
+    }
+
     pub fn office(&mut self, path: &Path, display: &str) -> Result<()> {
         let out = tempfile::Builder::new().prefix("wolfe-pdf-").tempdir()?;
-        let pdf = to_pdf(&self.extractor.office_profiles, path, out.path())?;
+        let pdf = to_pdf(&self.extractor.office_profiles, path, out.path(), &self.cancel)?;
         self.pdf(&pdf, display)
     }
 
     /// Like [`Walk::office`], but `false` if the conversion failed and nothing was sent.
     pub fn converted_pages(&mut self, path: &Path, display: &str) -> Result<bool> {
         let out = tempfile::Builder::new().prefix("wolfe-pdf-").tempdir()?;
-        match to_pdf(&self.extractor.office_profiles, path, out.path()) {
+        match to_pdf(&self.extractor.office_profiles, path, out.path(), &self.cancel) {
             Ok(pdf) => self.pdf(&pdf, display).map(|()| true),
-            Err(_) => Ok(false),
+            Err(_) => self.check().map(|()| false),
         }
     }
 
     pub fn djvu(&mut self, path: &Path, display: &str) -> Result<()> {
-        let ddjvu = proc::need("ddjvu", "DjVu files (install DjVuLibre)")?;
-        let out = tempfile::Builder::new().prefix("wolfe-pdf-").tempdir()?;
-        let pdf = out.path().join("out.pdf");
-        proc::run(Command::new(ddjvu).arg("-format=pdf").arg(path).arg(&pdf), TIMEOUT)?;
-        self.pdf(&pdf, display).context("after conversion by ddjvu")
+        // The PDF holds only pictures; the text of scanned books comes from another program.
+        let mut has_text = false;
+        if let Some(djvutxt) = proc::find("djvutxt") {
+            match proc::run(Command::new(djvutxt).arg(path), TIMEOUT, &self.cancel) {
+                Ok(output) => {
+                    // Pages end with a form feed.
+                    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+                    for (i, page) in text.split('\x0c').enumerate() {
+                        has_text |= !page.trim().is_empty();
+                        self.text_at(display, Modality::Text, i as u64 + 1, Unit::Page, page)?;
+                    }
+                }
+                Err(e) => drop(self.tolerate(display, Err(e.context("reading the text")))?),
+            }
+        }
+        let converted = self.converted(display, "ddjvu", "DjVu files (install DjVuLibre)", "-format=pdf", path);
+        if has_text { self.tolerate(display, converted).map(|_| ()) } else { converted }
     }
 
     pub fn postscript(&mut self, path: &Path, display: &str) -> Result<()> {
-        let ps2pdf = proc::need("ps2pdf", "PostScript files (install Ghostscript)")?;
+        self.converted(display, "ps2pdf", "PostScript files (install Ghostscript)", "-dSAFER", path)
+    }
+
+    fn converted(&mut self, display: &str, tool: &str, purpose: &str, option: &str, path: &Path) -> Result<()> {
+        let program = proc::need(tool, purpose)?;
         let out = tempfile::Builder::new().prefix("wolfe-pdf-").tempdir()?;
         let pdf = out.path().join("out.pdf");
-        proc::run(Command::new(ps2pdf).arg("-dSAFER").arg(path).arg(&pdf), TIMEOUT)?;
-        self.pdf(&pdf, display).context("after conversion by ps2pdf")
+        let mut command = Command::new(program);
+        command.arg(option).arg(path).arg(&pdf);
+        proc::run_watched(&mut command, TIMEOUT, &self.cancel, at_most(MAX_WHOLE_FILE, out.path()))?;
+        self.pdf(&pdf, display).with_context(|| format!("after conversion by {tool}"))
     }
 }

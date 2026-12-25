@@ -8,6 +8,7 @@ use std::path::{Component, Path};
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::formats::{Kind, kind_of};
+use crate::proc::Cancel;
 use crate::{Extractor, Item, Modality, Outcome, Payload, Sink, Unit, chunk};
 
 /// Containers inside containers inside ...
@@ -31,18 +32,22 @@ pub struct Walk<'a> {
     depth: u32,
     /// Bytes that may still be unpacked.
     pub budget: u64,
+    pub cancel: Cancel,
 }
 
 impl<'a> Walk<'a> {
     pub fn new(extractor: &'a Extractor, sink: &'a mut dyn Sink) -> Self {
-        Self { extractor, sink, depth: 0, budget: extractor.max_expanded_bytes }
+        Self { extractor, sink, depth: 0, budget: extractor.max_expanded_bytes, cancel: Cancel(extractor.cancelled.clone()) }
     }
 
     pub fn run(&mut self, path: &Path) -> Result<Outcome> {
         // Absolute, so that a name starting with `-` cannot be taken for an option by a program.
         let path = std::path::absolute(path)?;
         let display = path.to_string_lossy().into_owned();
-        self.file(&path, &display).map_err(|e| match e.downcast::<Aborted>() {
+        let result = self.file(&path, &display);
+        // Whatever else went wrong was probably a consequence.
+        self.cancel.check()?;
+        result.map_err(|e| match e.downcast::<Aborted>() {
             Ok(aborted) => aborted.0,
             Err(e) => e,
         })
@@ -65,12 +70,13 @@ impl<'a> Walk<'a> {
             Kind::Text => self.text_file(path, display)?,
             Kind::Html => self.html(path, display)?,
             Kind::Pdf => self.pdf(path, display)?,
+            Kind::Office if crate::sheets::is_spreadsheet(display) => self.spreadsheet(path, display)?,
             Kind::Office => self.office(path, display)?,
             Kind::Djvu => self.djvu(path, display)?,
             Kind::PostScript => self.postscript(path, display)?,
             Kind::Epub => self.epub(path, display)?,
             Kind::Image => {
-                let image = crate::pictures::load(path)?;
+                let image = crate::pictures::load(path, &self.cancel)?;
                 self.image(display, 0, Unit::Byte, String::new(), image)?;
             }
             Kind::Audio => self.audio(path, display)?,
@@ -93,7 +99,13 @@ impl<'a> Walk<'a> {
         Ok(Outcome::Extracted)
     }
 
+    /// An error that ends everything if the extraction was cancelled.
+    pub fn check(&self) -> Result<()> {
+        self.cancel.check().map_err(|e| anyhow::Error::new(Aborted(e)))
+    }
+
     pub fn emit(&mut self, item: Item) -> Result<()> {
+        self.check()?;
         self.sink.item(item).map_err(|e| anyhow::Error::new(Aborted(e)))
     }
 
@@ -161,6 +173,7 @@ impl<'a> Walk<'a> {
 
     /// Turn a failure into a warning, unless everything is being aborted. Tells whether it worked.
     pub fn tolerate(&mut self, display: &str, result: Result<()>) -> Result<bool> {
+        self.check()?;
         match result {
             Ok(()) => Ok(true),
             Err(e) if e.is::<Aborted>() => Err(e),
@@ -174,6 +187,8 @@ impl<'a> Walk<'a> {
     /// Copy a member to a temporary file, extract that, and delete it again.
     pub fn unpacked(&mut self, display: &str, data: &mut dyn Read) -> Result<()> {
         // No need to unpack what could not be used anyway.
+        let mut data = Checked { inner: data, cancel: self.cancel.clone() };
+        let data = &mut data;
         let mut start = Vec::with_capacity(HEAD);
         data.take(HEAD as u64).read_to_end(&mut start).context("unpacking")?;
         if kind_of(display).is_none() && !looks_like_text(&start) {
@@ -202,6 +217,31 @@ impl<'a> Walk<'a> {
         self.budget -= bytes;
         Ok(())
     }
+}
+
+/// Fails when the extraction is cancelled.
+pub struct Checked<R> {
+    pub inner: R,
+    pub cancel: Cancel,
+}
+
+impl<R: Read> Read for Checked<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.is_set() {
+            return Err(std::io::Error::other("cancelled"));
+        }
+        self.inner.read(buf)
+    }
+}
+
+/// Read a file into memory unless it is too large for that.
+pub fn read_whole(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    File::open(path)?.take(limit + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > limit {
+        bail!("files of this kind are only read up to {} MB", limit >> 20);
+    }
+    Ok(data)
 }
 
 /// Enough of a file to recognise it.

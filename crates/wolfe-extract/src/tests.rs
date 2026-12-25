@@ -5,6 +5,8 @@ use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage, RgbaImage};
@@ -267,6 +269,19 @@ fn documents_cannot_phone_home() {
     let html = format!("<html><link rel=stylesheet href='{url}/a.css'><body>Hello <img src='{url}/b.png'></body></html>");
     let page = write(&dir, "page.html", html);
     assert!(extract(&page).text().contains("Hello"));
+    // The desktop's file service would open these on LibreOffice's behalf.
+    let host = server.local_addr().unwrap();
+    let images = ["http", "https", "ftp", "sftp", "dav", "smb"].map(|scheme| {
+        format!(
+            "<text:p>{scheme}<draw:frame svg:width='2cm' svg:height='2cm'><draw:image xlink:type='simple' \
+             xlink:show='embed' xlink:actuate='onLoad' xlink:href='{scheme}://{host}/share/c.png'/></draw:frame></text:p>"
+        )
+    });
+    let spaces = "xmlns:draw='urn:oasis:names:tc:opendocument:xmlns:drawing:1.0' xmlns:xlink='http://www.w3.org/1999/xlink' \
+                  xmlns:svg='urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0' xmlns:office=";
+    let linked = FLAT_ODT.replacen("xmlns:office=", spaces, 1).replace("</office:text>", &(images.concat() + "</office:text>"));
+    let found = extract(&write(&dir, "linked.fodt", linked));
+    assert!(found.text().contains("smb"), "{}", found.text());
     assert!(server.accept().is_err(), "the document made LibreOffice contact a server");
 }
 
@@ -743,4 +758,345 @@ fn mail_with_attachments() {
     assert_eq!(found.at("a.mbox!/message-1/notes.txt").len(), 1);
     let last = found.items.last().unwrap();
     assert!(last.plaintext.contains("Second") && last.offset == 2 && last.unit == Unit::Message);
+}
+
+/// As Apple Mail does it: text, picture, text.
+#[test]
+fn mail_with_pictures_between_the_text() {
+    let dir = dir();
+    let picture = png(&RgbImage::from_pixel(20, 20, Rgb([1, 2, 3])));
+    // Quoted-printable, to do without a base64 encoder.
+    let coded: String = picture.chunks(20).map(|c| c.iter().map(|b| format!("={b:02X}")).collect::<String>() + "=\r\n").collect();
+    let part = |kind: &str, body: &str| format!("--XX\r\nContent-Type: {kind}\r\n{body}\r\n");
+    let image = format!("Content-Disposition: inline; filename=a.png\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n{coded}");
+    let head = "Subject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=XX\r\n\r\n";
+    let mail = [head, &part("text/plain", "\r\nbefore"), &part("image/png", &image), &part("text/plain", "\r\nafter"), "--XX--\r\n"];
+    let found = extract(&write(&dir, "a.eml", mail.concat()));
+    assert_eq!(found.of(Modality::Image).len(), 1, "{:?}", found.warnings);
+    assert!(found.items.iter().any(|i| i.path.ends_with("a.eml!/a.png")));
+    assert!(found.text().contains("before") && found.text().contains("after"));
+
+    // A useless plain version.
+    let head = head.replace("mixed", "alternative");
+    let html = format!("\r\n<p>{}</p>", "The real message. ".repeat(30));
+    let mail = [&head, &part("text/plain", "\r\nUse another program."), &part("text/html", &html), "--XX--\r\n"];
+    let found = extract(&write(&dir, "b.eml", mail.concat()));
+    assert!(found.text().contains("The real message.") && !found.text().contains("Use another"), "{}", found.text());
+}
+
+// ---------------------------------------------------------------- limits
+
+#[test]
+fn cancelling_from_outside() {
+    let dir = dir();
+    let flag = Arc::new(AtomicBool::new(true));
+    let extractor = Extractor { cancelled: Some(flag.clone()), ..Default::default() };
+    let error = extractor.extract(&write(&dir, "a.txt", "text"), &mut Collected::default()).unwrap_err();
+    assert_eq!(error.to_string(), "cancelled");
+
+    let stop_in = |millis| {
+        flag.store(false, Ordering::Relaxed);
+        let flag = flag.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(millis));
+            flag.store(true, Ordering::Relaxed);
+        });
+        Instant::now()
+    };
+    let bomb = write(&dir, "bomb.pdf", form_bomb());
+    let started = stop_in(200);
+    assert_eq!(extractor.extract(&bomb, &mut Collected::default()).unwrap_err().to_string(), "cancelled");
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    if have("soffice") {
+        let odt = write(&dir, "a.fodt", FLAT_ODT);
+        let started = stop_in(100);
+        let mut sink = Collected::default();
+        assert_eq!(extractor.extract(&odt, &mut sink).unwrap_err().to_string(), "cancelled");
+        assert!(started.elapsed() < Duration::from_secs(3) && sink.warnings.is_empty());
+    }
+}
+
+/// Ten forms, each of which draws the next one ten times.
+fn form_bomb() -> Vec<u8> {
+    let mut out = "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+        2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+        3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R \
+        /Resources << /XObject << /X 5 0 R >> >> >>\nendobj\n\
+        4 0 obj\n<< /Length 5 >>\nstream\n/X Do\nendstream\nendobj\n"
+        .to_string();
+    for level in 5..15 {
+        let content = if level == 14 { "0 0 9 9 re f".to_string() } else { "/X Do ".repeat(10) };
+        out.push_str(&format!(
+            "{level} 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Length {} \
+             /Resources << /XObject << /X {} 0 R >> >> >>\nstream\n{content}\nendstream\nendobj\n",
+            content.len(),
+            level + 1
+        ));
+    }
+    out.push_str("trailer << /Size 15 /Root 1 0 R >>\n%%EOF\n");
+    out.into_bytes()
+}
+
+#[test]
+fn endless_pages_are_abandoned() {
+    let dir = dir();
+    let bomb = write(&dir, "bomb.pdf", form_bomb());
+    let started = Instant::now();
+    let error = pdf::pages(&bomb, &proc::Cancel::default(), Duration::from_millis(500), |_| Ok(())).unwrap_err();
+    assert!(error.to_string().contains("took longer"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn problems_in_pdfs_are_reported_once() {
+    let dir = dir();
+    let page = "q 100 0 0 100 0 0 cm BI /W 9 /H 9 /BPC 8 /CS /RGB /F /DCT ID nonsense EI Q";
+    let found = extract(&write(&dir, "a.pdf", pdf(&[page, page, PAGE])));
+    assert_eq!(found.warnings.len(), 1, "{:?}", found.warnings);
+    assert!(found.warnings[0].1.contains("page 1: a picture could not be decoded"));
+    assert_eq!(found.of(Modality::Image).len(), 3);
+}
+
+#[test]
+fn huge_files_and_pictures_are_refused() {
+    let dir = dir();
+    let path = dir.path().join("a.pdf");
+    std::fs::File::create(&path).unwrap().set_len(MAX_WHOLE_FILE + 1).unwrap();
+    assert!(failure(&path).contains("only read up to 512 MB"));
+    // 60000 x 60000 pixels in 54 bytes.
+    let mut bmp = b"BM\0\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0".to_vec();
+    bmp.extend([60000u32.to_le_bytes(), 60000u32.to_le_bytes()].concat());
+    bmp.extend([1, 0, 24, 0]);
+    bmp.resize(54, 0);
+    let error = failure(&write(&dir, "a.bmp", bmp));
+    assert!(error.contains("too large"), "{error}");
+}
+
+#[test]
+fn greedy_archives_are_refused() {
+    let dir = dir();
+    // A name of two megabytes.
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::GNULongName);
+    header.set_size(2 << 20);
+    header.set_cksum();
+    let mut data = tar_of(&[("a.txt", b"first")]);
+    data.truncate(1024);
+    data.extend(header.as_bytes());
+    data.resize(data.len() + (2 << 20), b'x');
+    let found = extract(&write(&dir, "a.tar", data));
+    assert_eq!(found.at("a.tar!/a.txt").len(), 1);
+    assert!(found.warnings[0].1.contains("damaged"), "{:?}", found.warnings);
+
+    let mut xz = lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(1)).unwrap();
+    xz.write_all(&tar_of(&[("a.txt", b"text")])).unwrap();
+    let mut xz = xz.finish().unwrap();
+    // Block header: size, flags, filter and its one property, the dictionary size: ask for 4 GB.
+    assert_eq!(xz[12..16], [2, 0, 0x21, 1]);
+    xz[16] = 40;
+    let mut crc = flate2::Crc::new();
+    crc.update(&xz[12..20]);
+    xz[20..24].copy_from_slice(&crc.sum().to_le_bytes());
+    let error = failure(&write(&dir, "a.tar.xz", xz));
+    assert!(error.contains("memory") || error.contains("tar"), "{error}");
+}
+
+#[test]
+fn sparse_tar_members() {
+    if !have("tar") {
+        return;
+    }
+    let dir = dir();
+    let path = write(&dir, "a.txt", "start");
+    let mut file = std::fs::File::options().write(true).open(&path).unwrap();
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(1 << 20)).unwrap();
+    file.write_all(b"the end").unwrap();
+    let tar = dir.path().join("a.tar");
+    let made = Command::new("tar").arg("--format=gnu").arg("-C").arg(dir.path()).arg("-Scf").arg(&tar).arg("a.txt").status();
+    if !made.is_ok_and(|s| s.success()) {
+        return;
+    }
+    assert!(tar.metadata().unwrap().len() < 1 << 20, "the file is not sparse on this system");
+    let found = extract(&tar);
+    assert!(found.at("a.txt").iter().any(|i| i.plaintext.contains("the end")), "{:?}", found.warnings);
+}
+
+#[test]
+fn a_late_accent_is_not_lost() {
+    let dir = dir();
+    let mut text = b"plain words\n".repeat(20_000);
+    text.extend(b"caf\xe9 cr\xe8me\n");
+    let found = extract(&write(&dir, "a.txt", &text));
+    let last = &found.items.last().unwrap().plaintext;
+    assert!(last.ends_with("café crème"), "{last}");
+    // Damage in real UTF-8 does not change how the rest is read.
+    let found = extract(&write(&dir, "b.txt", b"na\xc3\xafve \xff caf\xc3\xa9"));
+    assert_eq!(found.text(), "naïve \u{fffd} café");
+}
+
+#[test]
+fn databases_are_left_alone() {
+    let dir = dir();
+    let path = dir.path().join("a.db3");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode = WAL; CREATE TABLE t (name TEXT, data BLOB, note TEXT);
+         INSERT INTO t VALUES ('old', zeroblob(20000000), 'n');",
+    )
+    .unwrap();
+    let files = || {
+        let mut names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    // Still open: the newest rows are only in the log.
+    let before = files();
+    assert_eq!(before.len(), 3);
+    let text = extract(&path).text();
+    assert!(text.contains("name: old; data: <20000000 bytes>; note: n"), "{text}");
+    assert_eq!(files(), before);
+    drop(db);
+    assert_eq!(files().len(), 1);
+    assert!(extract(&path).text().contains("name: old"));
+    assert_eq!(files().len(), 1, "{:?}", files());
+}
+
+// ---------------------------------------------------------------- spreadsheets and other scripts
+
+fn convert(path: &Path, to: &str) -> PathBuf {
+    let profile = tempfile::tempdir().unwrap();
+    let status = Command::new("soffice")
+        .arg(format!("-env:UserInstallation=file://{}", profile.path().display()))
+        .args(["--headless", "--convert-to", to, "--outdir"])
+        .args([path.parent().unwrap(), path])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    path.with_extension(to)
+}
+
+const FLAT_ODS: &str = r#"<?xml version="1.0"?><office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+ xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+ xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+ xmlns:number="urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0" office:version="1.2"
+ office:mimetype="application/vnd.oasis.opendocument.spreadsheet"><office:automatic-styles>
+ <number:date-style style:name="iso"><number:year number:style="long"/><number:text>-</number:text><number:month/></number:date-style>
+ <style:style style:name="day" style:family="table-cell" style:data-style-name="iso"/>
+ <style:style style:name="off" style:family="table"><style:table-properties table:display="false"/></style:style>
+ </office:automatic-styles><office:body><office:spreadsheet>
+ <table:table table:name="Birds"><table:table-row><table:table-cell office:value-type="string"><text:p>LONG</text:p></table:table-cell>
+ <table:table-cell office:value-type="float" office:value="3.14159265358979"><text:p>3.14</text:p></table:table-cell>
+ <table:table-cell table:number-columns-repeated="16000"/><table:table-cell office:value-type="string"><text:p>far &amp; away</text:p></table:table-cell></table:table-row>
+ <table:table-row table:number-rows-repeated="1000000"><table:table-cell table:number-columns-repeated="16384"/></table:table-row>
+ <table:table-row><table:table-cell table:style-name="day" office:value-type="date" office:date-value="2024-02-29"><text:p>29/02/24</text:p></table:table-cell></table:table-row></table:table>
+ <table:table table:name="Secret" table:style-name="off"><table:table-row><table:table-cell office:value-type="string"><text:p>hidden treasure</text:p></table:table-cell></table:table-row></table:table>
+ </office:spreadsheet></office:body></office:document>"#;
+
+#[test]
+fn spreadsheet_cells() {
+    if !have("soffice") {
+        return;
+    }
+    let dir = dir();
+    let long = format!("start {}finish", "of a very long cell ".repeat(20));
+    // Few enough pages to be drawn quickly.
+    let small = FLAT_ODS.replace("16000", "20").replace("1000000", "20").replace("16384", "20");
+    let small = write(&dir, "small.fods", small.replace("LONG", &long));
+    let paths = [small.clone(), convert(&small, "xlsx"), convert(&small, "xls"), convert(&small, "ods")];
+    std::thread::scope(|scope| {
+        for path in &paths {
+            let long = &long;
+            scope.spawn(move || {
+                let found = extract(path);
+                let text = found.text();
+                let name = path.display();
+                assert!(found.warnings.is_empty(), "{name}: {:?}", found.warnings);
+                for part in ["Sheet Birds\n", "3.14159265358979", "far & away\n2024-02-29", "Sheet Secret (hidden)\nhidden treasure", long] {
+                    assert!(text.contains(part), "{name}: no {part:?} in {text}");
+                }
+                assert!(!found.of(Modality::Image).is_empty(), "{name}");
+            });
+        }
+    });
+}
+
+#[test]
+fn empty_cells_cost_nothing() {
+    let dir = dir();
+    let path = write(&dir, "a.fods", FLAT_ODS);
+    let mut found = Collected::default();
+    let extractor = Extractor::default();
+    assert!(walk::Walk::new(&extractor, &mut found).cells(&path, "a.fods").unwrap());
+    assert!(found.text().contains("far & away\n2024-02-29"), "{}", found.text());
+}
+
+#[test]
+fn right_to_left_documents() {
+    if !have("soffice") {
+        return;
+    }
+    let dir = dir();
+    for (name, words) in [
+        ("hebrew", "שלום לכל העולם בשעה 12:30 בערב"),
+        ("arabic", "مرحبا بالعالم الجميل"),
+        ("brackets", "שלום (לכל) העולם"),
+        ("mixed", "The word שלום means peace"),
+    ] {
+        let found = extract(&write(&dir, &format!("{name}.fodt"), FLAT_ODT.replace("Quarterly office report", words)));
+        assert_eq!(found.text(), words, "{name}");
+    }
+}
+
+// ---------------------------------------------------------------- more about sound and video
+
+#[test]
+fn sound_that_starts_late() {
+    if !have("ffmpeg") {
+        return;
+    }
+    let dir = dir();
+    let film = dir.path().join("a.mkv");
+    let args = ["-f", "lavfi", "-i", "testsrc=s=64x64:r=5:d=2", "-itsoffset", "1000000", "-f", "lavfi", "-i", "sine=d=2"];
+    if !ffmpeg(&[&args[..], &["-map", "0", "-map", "1", "-c:v", "mpeg4"]].concat(), &film) {
+        return;
+    }
+    let found = extract(&film);
+    let audio = found.of(Modality::Audio);
+    assert_eq!(audio.len(), 1);
+    assert!(audio[0].offset.abs_diff(1_000_000) <= 1, "{}", audio[0].offset);
+}
+
+#[test]
+fn rare_keyframes_and_more_tracks() {
+    if !have("ffmpeg") {
+        return;
+    }
+    let dir = dir();
+    let film = dir.path().join("a.mkv");
+    let args = ["-f", "lavfi", "-i", "testsrc=s=64x64:r=2:d=100", "-f", "lavfi", "-i", "sine=d=3", "-map", "0", "-map", "1",
+        "-map", "1", "-c:v", "mpeg4", "-g", "600", "-sc_threshold", "1000000000", "-metadata", "title=x showinfo pts_time:77 y"];
+    assert!(ffmpeg(&args, &film));
+    let found = extract(&film);
+    let times: Vec<_> = found.of(Modality::Image).iter().map(|i| i.offset).collect();
+    assert_eq!(times[0], 0, "{times:?}");
+    assert!(times.windows(2).all(|w| w[1] > w[0] && w[1] - w[0] <= 30) && *times.last().unwrap() >= 70, "{times:?}");
+    assert_eq!(found.warnings.len(), 1);
+    assert!(found.warnings[0].1.contains("first of 2 audio tracks"), "{:?}", found.warnings);
+}
+
+#[test]
+fn playlists_are_not_followed() {
+    if !have("ffmpeg") {
+        return;
+    }
+    let dir = dir();
+    assert!(ffmpeg(&["-f", "lavfi", "-i", "sine=d=1"], &dir.path().join("private.wav")));
+    // The NUL keeps it from being taken for text.
+    let list = b"ffconcat version 1.0\nfile private.wav\n#\0\n";
+    for name in ["a.mp3", "a.mp4", "a.avif"] {
+        let error = failure(&write(&dir, name, list));
+        assert!(error.contains("playlist"), "{name}: {error}");
+    }
 }

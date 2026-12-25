@@ -53,6 +53,7 @@ impl Walk<'_> {
         let output = proc::run(
             Command::new(&f3d).args(["--no-config", "--no-render", "--verbose=debug"]).arg(path),
             TIMEOUT,
+            &self.cancel,
         )
         .context("reading the model")?;
         let output = [output.stdout, output.stderr].concat();
@@ -82,12 +83,13 @@ impl Walk<'_> {
                     .arg(&picture)
                     .arg(path),
                 TIMEOUT,
+                &self.cancel,
             )
             .with_context(|| format!("rendering the {view} view (F3D must be able to render offscreen)"))?;
             if !picture.exists() {
                 bail!("F3D did not write a picture; it must be able to render offscreen");
             }
-            self.image(display, i as u64, Unit::View, format!("3D model, {view} view"), pictures::load(&picture)?)?;
+            self.image(display, i as u64, Unit::View, format!("3D model, {view} view"), pictures::load(&picture, &self.cancel)?)?;
         }
         Ok(())
     }

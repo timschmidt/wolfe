@@ -66,7 +66,7 @@ const CATEGORIES: &[Category] = &[
             ".otp", ".ots", ".ott", ".pot", ".potm", ".potx", ".pps", ".ppsm", ".ppsx", ".ppt", ".pptm", ".pptx",
             ".rtf", ".sda", ".sdc", ".sdd", ".sdw", ".slk", ".svg", ".sxc", ".sxd", ".sxg", ".sxi", ".sxm", ".sxw",
             ".uof", ".uop", ".uos", ".uot", ".vdx", ".vsd", ".vsdx", ".wp", ".wp4", ".wp5", ".wp6", ".wp7", ".wpd",
-            ".xls", ".xlsm", ".xlsx", ".xlt", ".xltm", ".xltx",
+            ".xls", ".xlsb", ".xlsm", ".xlsx", ".xlt", ".xltm", ".xltx",
         ],
     },
     Category {

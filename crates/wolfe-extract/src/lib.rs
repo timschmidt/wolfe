@@ -6,6 +6,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::Result;
 pub use image::RgbImage;
@@ -24,6 +25,7 @@ mod model3d;
 mod pdf;
 mod pictures;
 mod proc;
+mod sheets;
 #[cfg(test)]
 mod tests;
 mod walk;
@@ -34,6 +36,9 @@ pub use convert::OfficeProfiles;
 pub const SAMPLE_RATE: u32 = 16_000;
 /// Longest audio segment ever produced, in seconds. The embedding model hears at most 30 s.
 pub const MAX_SEGMENT_SECONDS: u32 = 30;
+
+/// Largest file that is accepted in formats which must be held in memory as a whole.
+pub const MAX_WHOLE_FILE: u64 = 512 << 20;
 
 /// What gets embedded.
 #[derive(Debug, Clone)]
@@ -161,11 +166,19 @@ pub struct Extractor {
     pub max_expanded_bytes: u64,
     /// LibreOffice profiles, kept for reuse; shared by clones and deleted with the last one.
     pub office_profiles: OfficeProfiles,
+    /// Set to true to stop: programs are killed and [`Extractor::extract`] returns an error, both
+    /// within a fraction of a second (except while the listener or the sink is busy).
+    pub cancelled: Option<Arc<AtomicBool>>,
 }
 
 impl Default for Extractor {
     fn default() -> Self {
-        Self { listener: None, max_expanded_bytes: 16 << 30, office_profiles: OfficeProfiles::default() }
+        Self {
+            listener: None,
+            max_expanded_bytes: 16 << 30,
+            office_profiles: OfficeProfiles::default(),
+            cancelled: None,
+        }
     }
 }
 
@@ -179,7 +192,7 @@ impl Extractor {
 
 /// Decode a picture file to RGB, upright and on a white background. Used for image queries.
 pub fn load_image(path: &Path) -> Result<RgbImage> {
-    pictures::load(&std::path::absolute(path)?)
+    pictures::load(&std::path::absolute(path)?, &proc::Cancel::default())
 }
 
 /// Decode the first [`MAX_SEGMENT_SECONDS`] seconds of a recording. Used for audio queries.

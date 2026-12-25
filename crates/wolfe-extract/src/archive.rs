@@ -1,20 +1,25 @@
 //! Archives, handled one member at a time so that little disk space is needed.
 
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::rc::Rc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use tempfile::TempDir;
 
-use crate::walk::{Walk, member_path};
+use crate::walk::{Checked, Walk, member_path};
 use crate::{Modality, proc};
 
 /// How many members the summary names.
 const LISTED: usize = 200;
 const TIMEOUT: Duration = Duration::from_secs(1800);
+/// Longest header of a tar member, including records for long names and other extensions.
+const MAX_TAR_HEADER: u64 = 1 << 20;
+/// Most memory a decompressor may ask for. The highest regular setting of `xz` needs 65 MB.
+const MAX_DICTIONARY_KB: u32 = 512 * 1024;
 
 #[derive(Default)]
 struct Listing {
@@ -40,6 +45,8 @@ fn is_junk(name: &str) -> bool {
 struct Limited<R> {
     inner: R,
     left: u64,
+    /// The same for what is currently being done, if there is a limit to that.
+    now: Rc<Cell<Option<u64>>>,
 }
 
 impl<R: Read> Read for Limited<R> {
@@ -49,6 +56,10 @@ impl<R: Read> Read for Limited<R> {
             .left
             .checked_sub(n as u64)
             .ok_or_else(|| io::Error::other("the archive expands to more than the permitted size"))?;
+        if let Some(now) = self.now.get() {
+            let rest = now.checked_sub(n as u64);
+            self.now.set(Some(rest.ok_or_else(|| io::Error::other("a member's header is unreasonably large"))?));
+        }
         Ok(n)
     }
 }
@@ -73,7 +84,7 @@ impl Walk<'_> {
         } else if magic.starts_with(b"BZh") {
             self.tar(bzip2::bufread::MultiBzDecoder::new(reader), display, &mut listing)
         } else if magic.starts_with(b"\xfd7zXZ\0") {
-            self.tar(lzma_rust2::XzReader::new(reader, true), display, &mut listing)
+            self.tar(lzma_rust2::XzReader::new_mem_limit(reader, true, MAX_DICTIONARY_KB), display, &mut listing)
         } else if magic.get(257..262) == Some(b"ustar") || display.to_lowercase().ends_with(".tar") {
             self.tar(reader, display, &mut listing)
         } else {
@@ -140,27 +151,39 @@ impl Walk<'_> {
     }
 
     fn tar(&mut self, reader: impl Read, display: &str, listing: &mut Listing) -> Result<()> {
-        let mut tar = tar::Archive::new(Limited { inner: reader, left: self.budget });
-        for entry in tar.entries()? {
+        let now = Rc::new(Cell::new(None));
+        let inner = Checked { inner: reader, cancel: self.cancel.clone() };
+        let mut tar = tar::Archive::new(Limited { inner, left: self.budget, now: now.clone() });
+        let mut entries = tar.entries()?;
+        loop {
+            // Long names and attributes are read into memory along with the header.
+            now.set(Some(MAX_TAR_HEADER));
+            let Some(entry) = entries.next() else { break };
+            now.set(None);
             // Nothing after a damaged header can be found.
             let mut entry = entry.context("damaged or not a tar archive")?;
-            if !entry.header().entry_type().is_file() {
-                continue;
-            }
+            let kind = entry.header().entry_type();
             let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
-            if is_junk(&name) {
-                continue;
+            if (kind.is_file() || kind.is_gnu_sparse()) && !is_junk(&name) {
+                listing.add(&name);
+                // The holes of a sparse member are not seen by `Limited`.
+                if entry.size() > self.budget {
+                    bail!("the archive expands to more than the permitted size");
+                }
+                if !self.archive_member(display, &name, &mut entry)? {
+                    break;
+                }
             }
-            listing.add(&name);
-            if !self.archive_member(display, &name, &mut entry)? {
-                break;
-            }
+            // Here rather than while looking for the next header.
+            io::copy(&mut entry, &mut io::sink())?;
         }
         Ok(())
     }
 
     fn seven(&mut self, path: &Path, display: &str, listing: &mut Listing) -> Result<()> {
-        let mut archive = sevenz_rust2::ArchiveReader::open(path, sevenz_rust2::Password::empty())
+        let password = sevenz_rust2::Password::empty();
+        let limit = MAX_DICTIONARY_KB as usize;
+        let mut archive = sevenz_rust2::ArchiveReader::new_with_memory_limit(File::open(path)?, password, limit)
             .map_err(|e| anyhow!("cannot open the 7z file: {e}"))?;
         // Skipped members of a solid block must be decoded too, so go by the declared total.
         let mut left = self.budget;
@@ -180,7 +203,8 @@ impl Walk<'_> {
             };
             match step {
                 Ok(true) => {
-                    io::copy(data, &mut io::sink())?;
+                    let mut rest = Checked { inner: data, cancel: self.cancel.clone() };
+                    io::copy(&mut rest, &mut io::sink())?;
                     Ok(true)
                 }
                 Ok(false) => Err(io::Error::other("the rest of the archive was skipped").into()),
@@ -213,19 +237,9 @@ impl Walk<'_> {
         } else {
             bail!("`unrar` or `7z` is needed for RAR archives but neither was found on PATH");
         }
-        let budget = self.budget;
-        let mut checked = Instant::now();
-        let unpacked = proc::run_watched(&mut command, TIMEOUT, || {
-            if checked.elapsed() > Duration::from_millis(500) {
-                checked = Instant::now();
-                let size: u64 = files_in(&dir).iter().filter_map(|p| Some(p.symlink_metadata().ok()?.len())).sum();
-                if size > budget {
-                    bail!("the archive expands to more than the permitted size");
-                }
-            }
-            Ok(())
-        });
-        let files = files_in(&dir);
+        let watch = proc::at_most(self.budget, dir.path());
+        let unpacked = proc::run_watched(&mut command, TIMEOUT, &self.cancel, watch);
+        let files = proc::files_in(dir.path());
         if files.is_empty() {
             unpacked?;
             return Ok(());
@@ -243,21 +257,4 @@ impl Walk<'_> {
         }
         Ok(())
     }
-}
-
-/// Regular files below `dir`, sorted. Links are left out: they could point anywhere.
-fn files_in(dir: &TempDir) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let mut pending = vec![dir.path().to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            match entry.file_type() {
-                Ok(kind) if kind.is_dir() => pending.push(entry.path()),
-                Ok(kind) if kind.is_file() => files.push(entry.path()),
-                _ => {}
-            }
-        }
-    }
-    files.sort();
-    files
 }
