@@ -5,5 +5,23 @@ edition = "2024"
 license = "MIT"
 description = "Speech recognition and sound tagging for Wolfe, in Rust"
 
+[features]
+default = ["vulkan"]
+# Speech recognition on the GPU. The Vulkan loader is opened at run time, so nothing extra is
+# needed to build, and the binary still starts on machines without a GPU.
+vulkan = ["parakeet-rs/vulkan", "dep:burn", "dep:wgpu", "dep:cubecl-runtime", "dep:cubecl-environment"]
+
 [dependencies]
 anyhow = "1"
+# Without its default features no ONNX Runtime is built or downloaded: `burn` is pure Rust.
+parakeet-rs = { version = "=0.5.0", default-features = false, features = ["burn"] }
+tract-onnx = "0.23"
+# The version parakeet-rs uses, to give GPU memory back.
+burn = { version = "=0.22.0", default-features = false, features = ["std", "vulkan"], optional = true }
+# The versions burn uses, to look at the available GPUs and to choose the kernel cache directory.
+wgpu = { version = "30", default-features = false, features = ["vulkan", "std"], optional = true }
+cubecl-runtime = { version = "0.11", optional = true }
+cubecl-environment = { version = "0.11", optional = true }
+
+[dev-dependencies]
+hound = "3.5"
