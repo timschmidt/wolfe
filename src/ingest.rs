@@ -10,14 +10,15 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use embeddinggemma2::PreparedInput;
 use serde::Serialize;
 use tokio::sync::mpsc;
-use wolfe_extract::{Extractor, Item, Outcome, Sink};
+use tokio::time::{Instant, timeout_at};
+use wolfe_extract::{Extractor, Heard, Item, Listener, Outcome, Sink};
 
 use crate::engine::{Engine, EngineSlot};
 use crate::ignore::{IgnoreRules, collect_files};
@@ -63,7 +64,7 @@ pub struct Progress {
     removed: AtomicUsize,
     current: Mutex<String>,
     messages: Mutex<Vec<String>>,
-    cancelled: AtomicBool,
+    cancelled: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, rmcp::schemars::JsonSchema)]
@@ -162,7 +163,7 @@ pub async fn ingest_tree(
     let known = store.files_on_disk(path_str(root)?).await?;
     if options.prune {
         let found: HashSet<&str> = files.iter().filter_map(|f| f.to_str()).collect();
-        for path in known.keys().filter(|p| !found.contains(p.as_str()) && !Path::new(p).exists()) {
+        for path in known.keys().filter(|p| !found.contains(p.as_str()) && is_gone(Path::new(p))) {
             store.remove(path).await?;
             progress.removed.fetch_add(1, Relaxed);
         }
@@ -180,19 +181,10 @@ pub async fn ingest_files(
     progress: &Arc<Progress>,
 ) -> Result<()> {
     progress.total.fetch_add(files.len(), Relaxed);
-    let mut sources = Vec::new();
-    for path in files {
-        match Source::new(&path, &known) {
-            Ok(source) if source.unchanged && !options.reindex => {
-                progress.unchanged.fetch_add(1, Relaxed);
-            }
-            Ok(source) => sources.push(source),
-            Err(err) => {
-                progress.failed.fetch_add(1, Relaxed);
-                progress.message(format!("{}: {err:#}", path.display()));
-            }
-        }
-    }
+    let sources = {
+        let (reindex, progress) = (options.reindex, progress.clone());
+        tokio::task::spawn_blocking(move || changed(files, &known, reindex, &progress)).await?
+    };
     if sources.is_empty() {
         return Ok(());
     }
@@ -200,23 +192,28 @@ pub async fn ingest_files(
     let (writes, mut finished) = mpsc::channel::<Write>(16);
     let pipeline = {
         let (engine, progress, workers) = (engine.clone(), progress.clone(), options.workers);
-        tokio::task::spawn_blocking(move || {
-            let engine = engine.get()?;
-            run_pipeline(&engine, &sources, workers, &progress, &writes)
-        })
+        tokio::task::spawn_blocking(move || run_pipeline(engine, &sources, workers, &progress, &writes))
     };
 
     // Write in batches: every write is a new version of the table with its own files.
-    let mut replaced = Vec::new();
-    let mut records = Vec::new();
-    let mut last_write = Instant::now();
+    let mut batch = Write::default();
+    let mut due = Instant::now() + WRITE_INTERVAL;
     let mut result = Ok(());
-    while let Some(write) = finished.recv().await {
-        replaced.extend(write.replaces);
-        records.extend(write.records);
-        if records.len() >= WRITE_BATCH || last_write.elapsed() >= WRITE_INTERVAL {
-            result = flush(store, &mut replaced, &mut records, progress).await;
-            last_write = Instant::now();
+    loop {
+        // Finished files should not wait for a slow one, such as a long recording.
+        let full = match timeout_at(due, finished.recv()).await {
+            Ok(None) => break,
+            Ok(Some(write)) => {
+                batch.replaces.extend(write.replaces);
+                batch.records.extend(write.records);
+                batch.stamps.extend(write.stamps);
+                batch.records.len() >= WRITE_BATCH
+            }
+            Err(_) => true,
+        };
+        if full {
+            result = flush(store, &mut batch, progress).await;
+            due = Instant::now() + WRITE_INTERVAL;
             if result.is_err() {
                 // Dropping the receiver stops the pipeline.
                 break;
@@ -227,19 +224,44 @@ pub async fn ingest_files(
     let pipeline = pipeline.await.context("the ingest pipeline panicked")?;
     result?;
     // Also after an error or cancellation: these files are complete.
-    flush(store, &mut replaced, &mut records, progress).await?;
-    pipeline?;
-    store.compact().await
+    flush(store, &mut batch, progress).await?;
+    store.compact().await;
+    pipeline
 }
 
-async fn flush(store: &Store, replaced: &mut Vec<String>, records: &mut Vec<Record>, progress: &Progress) -> Result<()> {
-    if !replaced.is_empty() || !records.is_empty() {
-        store.replace(replaced, records).await.context("writing to the index")?;
+/// The files that are new or have changed.
+fn changed(files: Vec<PathBuf>, known: &BTreeMap<String, FileInfo>, reindex: bool, progress: &Progress) -> Vec<Source> {
+    let mut sources = Vec::new();
+    for path in files {
+        match Source::new(&path, known) {
+            Ok(source) if source.unchanged && !reindex => {
+                progress.unchanged.fetch_add(1, Relaxed);
+            }
+            Ok(source) => sources.push(source),
+            Err(err) => {
+                progress.failed.fetch_add(1, Relaxed);
+                progress.message(format!("{}: {err:#}", path.display()));
+            }
+        }
+    }
+    sources
+}
+
+async fn flush(store: &Store, batch: &mut Write, progress: &Progress) -> Result<()> {
+    let Write { replaces, records, stamps } = std::mem::take(batch);
+    if !replaces.is_empty() || !records.is_empty() {
+        store.replace(&replaces, &records).await.context("writing to the index")?;
         progress.records.fetch_add(records.len(), Relaxed);
-        replaced.clear();
-        records.clear();
+    }
+    for (source, modified) in &stamps {
+        store.stamp(source, modified).await.context("writing to the index")?;
     }
     Ok(())
+}
+
+/// Certainly deleted, as opposed to unreadable or on a disk with problems.
+pub fn is_gone(path: &Path) -> bool {
+    matches!(path.try_exists(), Ok(false))
 }
 
 /// Paths are stored as text, so files whose names are not UTF-8 cannot be indexed.
@@ -252,7 +274,6 @@ struct Source {
     name: String,
     size: u64,
     modified: String,
-    in_index: bool,
     unchanged: bool,
 }
 
@@ -265,7 +286,6 @@ impl Source {
         Ok(Self {
             path: path.to_path_buf(),
             size: meta.len(),
-            in_index: info.is_some(),
             unchanged: info.is_some_and(|i| i.size_bytes == meta.len() && i.modified_at == modified),
             modified,
             name,
@@ -274,27 +294,81 @@ impl Source {
 }
 
 /// Finished work for the index.
+#[derive(Default)]
 struct Write {
-    /// Set on a file's first write if older records have to go.
-    replaces: Option<String>,
+    /// Files whose older records have to go. Named even if there were none when the ingest began:
+    /// another job may have added them since.
+    replaces: Vec<String>,
     records: Vec<Record>,
+    /// Files written in parts that are now complete, with their time.
+    stamps: Vec<(String, String)>,
+}
+
+/// The engine, loaded when the first piece needs it: a tree without changes or with nothing but
+/// unsupported files is done without.
+struct LazyEngine {
+    slot: Arc<EngineSlot>,
+    engine: OnceLock<Arc<Engine>>,
+    /// Why it cannot be used. Everything stops then.
+    broken: OnceLock<String>,
+}
+
+impl LazyEngine {
+    fn get(&self) -> Result<&Arc<Engine>> {
+        if self.broken.get().is_some() {
+            bail!("the models are not available");
+        }
+        if let Some(engine) = self.engine.get() {
+            return Ok(engine);
+        }
+        match self.slot.get() {
+            Ok(engine) => Ok(self.engine.get_or_init(|| engine)),
+            Err(err) => {
+                let _ = self.broken.set(format!("{err:#}"));
+                Err(err)
+            }
+        }
+    }
+
+    /// After a failure: is it the engine or the input?
+    fn check(&self) {
+        if let Some(engine) = self.engine.get()
+            && let Err(err) = engine.check()
+        {
+            let _ = self.broken.set(format!("the embedding model stopped working: {err:#}"));
+            self.slot.discard(engine);
+        }
+    }
+}
+
+impl Listener for LazyEngine {
+    fn listen(&self, samples: &[f32]) -> Result<Heard> {
+        self.get()?.listen(samples)
+    }
 }
 
 /// From the extraction threads to the embedding thread. Messages about one file are in order.
+#[expect(clippy::large_enum_variant, reason = "only a few are ever queued")]
 enum Message {
     Piece { file: usize, record: Record, input: PreparedInput },
     Done { file: usize, result: Result<Outcome> },
 }
 
 fn run_pipeline(
-    engine: &Engine,
+    slot: Arc<EngineSlot>,
     sources: &[Source],
     workers: usize,
     progress: &Progress,
     writes: &mpsc::Sender<Write>,
 ) -> Result<()> {
     let next = AtomicUsize::new(0);
-    let extractor = engine.extractor();
+    let engine = Arc::new(LazyEngine { slot, engine: OnceLock::new(), broken: OnceLock::new() });
+    let extractor = Extractor {
+        listener: Some(engine.clone()),
+        cancelled: Some(progress.cancelled.clone()),
+        ..Default::default()
+    };
+    let engine = &*engine;
     let (sender, receiver) = sync_channel(EMBED_BATCH);
     std::thread::scope(|scope| {
         for _ in 0..workers.clamp(1, sources.len()) {
@@ -304,11 +378,15 @@ fn run_pipeline(
         drop(sender);
         // Returning drops the receiver, which makes the extraction threads stop.
         embed_pieces(engine, sources, progress, receiver, writes)
-    })
+    })?;
+    match engine.broken.get() {
+        Some(reason) => bail!("{reason}"),
+        None => Ok(()),
+    }
 }
 
 fn extract_files(
-    engine: &Engine,
+    engine: &LazyEngine,
     extractor: &Extractor,
     sources: &[Source],
     next: &AtomicUsize,
@@ -318,7 +396,7 @@ fn extract_files(
     loop {
         let file = next.fetch_add(1, Relaxed);
         let Some(source) = sources.get(file) else { return };
-        if progress.is_cancelled() {
+        if progress.is_cancelled() || engine.broken.get().is_some() {
             return;
         }
         if progress.verbose {
@@ -336,7 +414,7 @@ fn extract_files(
 }
 
 struct PieceSink<'a> {
-    engine: &'a Engine,
+    engine: &'a LazyEngine,
     source: &'a Source,
     file: usize,
     progress: &'a Progress,
@@ -350,7 +428,7 @@ impl Sink for PieceSink<'_> {
         if self.progress.is_cancelled() {
             bail!("cancelled");
         }
-        let input = match self.engine.prepare(&item) {
+        let input = match self.engine.get()?.prepare(&item) {
             Ok(input) => input,
             Err(err) => {
                 self.warn(&item.path, format!("{err:#}"));
@@ -385,10 +463,11 @@ impl Sink for PieceSink<'_> {
 struct Pending {
     records: Vec<Record>,
     partly_written: bool,
+    error: Option<anyhow::Error>,
 }
 
 fn embed_pieces(
-    engine: &Engine,
+    engine: &LazyEngine,
     sources: &[Source],
     progress: &Progress,
     receiver: Receiver<Message>,
@@ -422,8 +501,13 @@ fn embed_pieces(
                     record.embedding = embedding;
                     files.entry(file).or_default().records.push(record);
                 }
-                Err(err) => progress.warn(format!("{}: {err:#}", record.path)),
+                Err(err) => {
+                    files.entry(file).or_default().error.get_or_insert(err);
+                }
             }
+        }
+        if engine.broken.get().is_some() {
+            return Ok(());
         }
 
         // A huge archive is written in parts. Without a time stamp the parts do not count as an
@@ -431,28 +515,30 @@ fn embed_pieces(
         for (&file, pending) in files.iter_mut().filter(|(_, p)| p.records.len() >= 4 * WRITE_BATCH) {
             let mut records = std::mem::take(&mut pending.records);
             records.iter_mut().for_each(|r| r.modified_at.clear());
-            let source = &sources[file];
-            let replaces = (source.in_index && !pending.partly_written).then(|| source.name.clone());
+            let replaces = if pending.partly_written { vec![] } else { vec![sources[file].name.clone()] };
             pending.partly_written = true;
-            send(Write { replaces, records })?;
+            send(Write { replaces, records, stamps: vec![] })?;
         }
 
         for (file, result) in done {
             let source = &sources[file];
             let pending = files.remove(&file).unwrap_or_default();
-            let replaces = (source.in_index && !pending.partly_written).then(|| source.name.clone());
+            // With a piece missing the file does not count as done: what the index holds is kept, and
+            // the file is tried again next time.
+            let result = pending.error.map_or(result, Err);
+            let (replaces, stamps) = match pending.partly_written {
+                true => (vec![], vec![(source.name.clone(), source.modified.clone())]),
+                false => (vec![source.name.clone()], vec![]),
+            };
             match result {
-                Ok(Outcome::Extracted) => {
-                    progress.indexed.fetch_add(1, Relaxed);
-                    send(Write { replaces, records: pending.records })?;
+                Ok(outcome) => {
+                    match outcome {
+                        Outcome::Extracted => progress.indexed.fetch_add(1, Relaxed),
+                        Outcome::Unsupported => progress.unsupported.fetch_add(1, Relaxed),
+                    };
+                    send(Write { replaces, records: pending.records, stamps })?;
                 }
-                Ok(Outcome::Unsupported) => {
-                    progress.unsupported.fetch_add(1, Relaxed);
-                    if replaces.is_some() {
-                        send(Write { replaces, records: Vec::new() })?;
-                    }
-                }
-                Err(_) if progress.is_cancelled() => {}
+                Err(_) if progress.is_cancelled() || engine.broken.get().is_some() => {}
                 Err(err) => {
                     progress.failed.fetch_add(1, Relaxed);
                     progress.message(format!("{}: {err:#}", source.name));
@@ -464,17 +550,18 @@ fn embed_pieces(
 }
 
 /// Embed a batch; if that fails (out of GPU memory, say), one by one to find the culprit.
-fn embed_each(engine: &Engine, inputs: &[PreparedInput]) -> Vec<Result<Vec<f32>>> {
-    if inputs.is_empty() {
-        return Vec::new();
-    }
+fn embed_each(lazy: &LazyEngine, inputs: &[PreparedInput]) -> Vec<Result<Vec<f32>>> {
+    // Inputs exist only if the engine was there to prepare them.
+    let Some(engine) = lazy.engine.get().filter(|_| !inputs.is_empty()) else { return Vec::new() };
     match engine.embed(inputs) {
         Ok(vectors) if vectors.len() == inputs.len() => vectors.into_iter().map(Ok).collect(),
-        _ => inputs
-            .iter()
-            .map(|input| {
-                engine.embed(std::slice::from_ref(input))?.pop().context("the model returned no embedding")
-            })
-            .collect(),
+        _ => {
+            lazy.check();
+            if lazy.broken.get().is_some() {
+                return inputs.iter().map(|_| Err(anyhow!("the embedding model stopped working"))).collect();
+            }
+            let one = |input| engine.embed(std::slice::from_ref(input))?.pop().context("the model returned no embedding");
+            inputs.iter().map(one).collect()
+        }
     }
 }

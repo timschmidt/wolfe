@@ -20,9 +20,9 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::{EngineSlot, Task};
-use crate::ignore::{IgnoreRules, absolute};
+use crate::ignore::{IgnoreRules, absolute, absolute_member};
 use crate::ingest::{IngestOptions, ingest_tree};
-use crate::jobs::{JobInfo, JobKind, Jobs};
+use crate::jobs::{JobInfo, JobKind, JobState, Jobs};
 use crate::models::{self, EMBEDDING_MODEL};
 use crate::search::{self, Query, SearchRequest, parse_time};
 use crate::store::{FileInfo, Filter, Hit, Piece, Store};
@@ -410,12 +410,14 @@ impl WolfeServer {
     fn allowed(&self, path: &str) -> Result<PathBuf> {
         // The server's working directory means nothing to its clients.
         ensure!(Path::new(path).is_absolute(), "`{path}` is not an absolute path");
-        let path = std::fs::canonicalize(path).with_context(|| format!("cannot open {path}"))?;
+        // Judge first and open later, so that errors do not tell what exists elsewhere.
+        let resolved = absolute(Path::new(path))?;
         let roots = &self.shared.options.allowed_roots;
-        if !roots.is_empty() && !roots.iter().any(|root| path.starts_with(root)) {
-            bail!("{} is outside the directories this server may read", path.display());
+        if !roots.is_empty() && !roots.iter().any(|root| resolved.starts_with(root)) {
+            bail!("{path} is outside the directories this server may read");
         }
-        Ok(path)
+        std::fs::metadata(&resolved).with_context(|| format!("cannot open {path}"))?;
+        Ok(resolved)
     }
 
     fn readable(&self, path: &str, ignore: Vec<String>) -> Result<(PathBuf, IgnoreRules)> {
@@ -437,13 +439,13 @@ impl WolfeServer {
             query,
             task: p.task,
             filter: Filter {
-                under: p.under,
+                under: p.under.as_deref().map(indexed_path).transpose()?,
                 modalities: modalities(p.modalities)?,
                 extensions: p.extensions,
                 modified_after: p.modified_after.as_deref().map(parse_time).transpose()?,
                 modified_before: p.modified_before.as_deref().map(parse_time).transpose()?,
             },
-            offset: p.offset,
+            offset: p.offset.min(1_000_000),
             limit: p.limit.unwrap_or(10).clamp(1, 100),
             one_per_file: !p.all_passages,
         };
@@ -459,8 +461,8 @@ impl WolfeServer {
     }
 
     async fn run_read(&self, p: ReadParams) -> Result<Document> {
-        ensure!(!p.path.is_empty(), "`path` is missing");
-        let mut passages = self.shared.store.pieces(&Filter { under: Some(p.path.clone()), ..Default::default() }).await?;
+        let under = Some(indexed_path(&p.path)?);
+        let mut passages = self.shared.store.pieces(&Filter { under, ..Default::default() }).await?;
         ensure!(!passages.is_empty(), "{} is not in the index", p.path);
         let total = passages.len();
         let (passages, next_offset) = page(&mut passages, p.offset, p.limit.unwrap_or(20).clamp(1, 200));
@@ -469,7 +471,7 @@ impl WolfeServer {
 
     async fn run_list(&self, p: ListParams) -> Result<FileList> {
         let filter = Filter {
-            under: p.under,
+            under: p.under.as_deref().map(indexed_path).transpose()?,
             extensions: p.extensions,
             modalities: modalities(p.modalities)?,
             ..Default::default()
@@ -496,7 +498,7 @@ impl WolfeServer {
             device: shared.engine.device(),
             models_missing_bytes: models::missing_bytes()?,
             allowed_roots: shared.options.allowed_roots.iter().map(|r| r.display().to_string()).collect(),
-            jobs_running: shared.jobs.list().iter().filter(|j| j.state == crate::jobs::JobState::Running).count(),
+            jobs_running: shared.jobs.list().iter().filter(|j| j.state == JobState::Running).count(),
         })
     }
 
@@ -505,9 +507,14 @@ impl WolfeServer {
         ensure!(!path.contains("!/"), "single members cannot be removed; give the path of the file that contains them");
         // The file may be gone, so this cannot insist on resolving it.
         let path = absolute(Path::new(path))?;
+        for job in self.shared.jobs.list().iter().filter(|j| j.state == JobState::Running) {
+            if job.path.as_ref().is_some_and(|p| path.starts_with(p) || Path::new(p).starts_with(&path)) {
+                bail!("job {} is working on these files and would add them again; cancel it first", job.id);
+            }
+        }
         let records_removed = self.shared.store.remove(path.to_str().context("the path is not valid UTF-8")?).await?;
         if records_removed > 0 {
-            self.shared.store.compact().await?;
+            self.shared.store.compact().await;
         }
         Ok(Removed { records_removed })
     }
@@ -524,6 +531,12 @@ impl WolfeServer {
             }
         });
     }
+}
+
+/// A path as it is stored: resolved, but possibly inside a container.
+fn indexed_path(path: &str) -> Result<String> {
+    ensure!(Path::new(path).is_absolute(), "`{path}` is not an absolute path");
+    absolute_member(path)
 }
 
 fn modalities(names: Vec<String>) -> Result<Vec<String>> {
@@ -610,12 +623,16 @@ pub async fn serve_http(
     }
     let listener = tokio::net::TcpListener::bind(address).await.with_context(|| format!("listening on {address}"))?;
     eprintln!("serving MCP at http://{}/mcp", listener.local_addr()?);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            stop.cancel();
-        })
-        .await?;
+    let stopped = stop.clone();
+    let serving = axum::serve(listener, app).with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        stop.cancel();
+    });
+    tokio::select! {
+        result = serving => result?,
+        // Clients that keep their connection open do not get to prevent the shutdown.
+        () = async { stopped.cancelled().await; tokio::time::sleep(Duration::from_secs(3)).await } => {}
+    }
     server.shared.jobs.shut_down(SHUTDOWN_PATIENCE).await;
     Ok(())
 }

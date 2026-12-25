@@ -4,6 +4,7 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -90,6 +91,9 @@ pub struct ModelDirs {
 ///
 /// With every file present this touches no network at all.
 pub fn ensure_models() -> Result<ModelDirs> {
+    // Several jobs may ask at once; the others then find the files in place.
+    static DOWNLOADING: Mutex<()> = Mutex::new(());
+    let _guard = DOWNLOADING.lock().unwrap_or_else(PoisonError::into_inner);
     let cache = hub_cache()?;
     Ok(ModelDirs {
         embedder: ensure_repo(&cache, &EMBEDDER)?,
@@ -157,6 +161,7 @@ fn download(dir: &Path, repo: &Repo, file: &RemoteFile) -> Result<()> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
+        .timeout_recv_body(Some(Duration::from_secs(4 * 3600)))
         .build()
         .into();
     let mut body = agent.get(&url).call()?.into_body().into_reader();

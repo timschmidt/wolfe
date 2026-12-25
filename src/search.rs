@@ -47,7 +47,7 @@ pub async fn search(store: &Store, engine: &Arc<EngineSlot>, request: SearchRequ
     }
 
     // Fetch more and more until enough different files have turned up.
-    let wanted = offset + limit;
+    let wanted = offset.saturating_add(limit);
     let mut fetch = wanted.saturating_mul(4).max(50);
     loop {
         let hits = store.search(&vector, &filter, 0, fetch).await?;

@@ -1,5 +1,6 @@
 //! The models, loaded on demand and shared by ingest and search.
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -8,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use embeddinggemma2::{AudioClip, Device, EmbeddingGemma2, Input, Precision, PreparedInput};
 use serde::{Deserialize, Serialize};
 use wolfe_audio::{AudioDevice, Ears};
-use wolfe_extract::{Extractor, Heard, Item, Listener, Outcome, Payload, SAMPLE_RATE, Sink};
+use wolfe_extract::{Extractor, Heard, Item, Outcome, Payload, SAMPLE_RATE, Sink};
 
 use crate::models::{self, ModelDirs};
 
@@ -76,7 +77,7 @@ impl Task {
 pub struct Engine {
     model: EmbeddingGemma2,
     device: Device,
-    ears: Arc<Ears>,
+    ears: Ears,
 }
 
 impl Engine {
@@ -93,7 +94,7 @@ impl Engine {
             (_, DeviceChoice::Cuda(n)) if n != 0 => AudioDevice::Cpu,
             _ => AudioDevice::Auto,
         };
-        let ears = Arc::new(Ears::new(&dirs.sounds, &dirs.speech, audio_device)?);
+        let ears = Ears::new(&dirs.sounds, &dirs.speech, audio_device)?;
         Ok(Self { model, device, ears })
     }
 
@@ -101,8 +102,14 @@ impl Engine {
         self.device.to_string()
     }
 
-    pub fn extractor(&self) -> Extractor {
-        Extractor { listener: Some(Arc::new(EarsListener(self.ears.clone()))), ..Default::default() }
+    pub fn listen(&self, samples: &[f32]) -> Result<Heard> {
+        let heard = self.ears.listen(samples)?;
+        Ok(Heard { events: heard.events, transcript: heard.transcript })
+    }
+
+    /// Whether the embedding model works at all, for telling a bad input from a lost GPU.
+    pub fn check(&self) -> Result<()> {
+        self.embed_query(Task::Retrieval, "test").map(drop)
     }
 
     /// The CPU half of embedding (tokenising, resizing, spectrograms); safe to run on any thread.
@@ -110,7 +117,7 @@ impl Engine {
         let input = match &item.payload {
             Payload::Text(text) => {
                 let title = item.path.rsplit('/').next().unwrap_or(&item.path);
-                Input::text(format!("title: {title} | text: {text}"))
+                Input::text(plain(&format!("title: {title} | text: {text}")))
             }
             Payload::Image(image) => Input::image(image.clone()),
             Payload::Audio(samples) => Input::audio(AudioClip::new(samples.clone(), SAMPLE_RATE)),
@@ -123,7 +130,7 @@ impl Engine {
     }
 
     pub fn embed_query(&self, task: Task, text: &str) -> Result<Vec<f32>> {
-        self.model.embed_text(Some(task.prompt_name()), text)
+        self.model.embed_text(Some(task.prompt_name()), &plain(text))
     }
 
     /// A vector for searching by example: the first page, picture, half minute of sound or
@@ -172,12 +179,11 @@ fn load_embedder(dirs: &ModelDirs, choice: DeviceChoice) -> Result<(EmbeddingGem
     }
 }
 
-struct EarsListener(Arc<Ears>);
-
-impl Listener for EarsListener {
-    fn listen(&self, samples: &[f32]) -> Result<Heard> {
-        let heard = self.0.listen(samples)?;
-        Ok(Heard { events: heard.events, transcript: heard.transcript })
+/// The model takes `<|image|>` and its like as places to insert an image. In a file they are just text.
+fn plain(text: &str) -> Cow<'_, str> {
+    match ["<|image|>", "<|audio|>", "<|video|>"].iter().any(|marker| text.contains(marker)) {
+        true => Cow::Owned(text.replace("<|", "< |")),
+        false => Cow::Borrowed(text),
     }
 }
 
@@ -206,6 +212,14 @@ impl EngineSlot {
         let engine = Arc::new(Engine::load(&self.options)?);
         *state = (Some(engine.clone()), Instant::now());
         Ok(engine)
+    }
+
+    /// Load the models afresh next time, because `engine` has stopped working.
+    pub fn discard(&self, engine: &Arc<Engine>) {
+        let mut state = self.state();
+        if state.0.as_ref().is_some_and(|current| Arc::ptr_eq(current, engine)) {
+            state.0 = None;
+        }
     }
 
     /// The device in use, or `None` while no model is loaded. Does not wait for a load.

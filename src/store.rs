@@ -21,6 +21,8 @@ use serde::Serialize;
 use crate::ignore::absolute;
 use crate::models::{EMBEDDING_DIM, EMBEDDING_MODEL};
 
+/// Small fragments that are worth merging.
+const MANY_FRAGMENTS: usize = 16;
 const MODEL_KEY: &str = "wolfe.embedding_model";
 
 /// One embedded piece of a file.
@@ -236,13 +238,31 @@ impl Store {
         Ok(count)
     }
 
-    /// Merge small files and drop old versions, which otherwise pile up on disk.
-    pub async fn compact(&self) -> Result<()> {
+    /// Set the time of records that were written before their file was complete.
+    pub async fn stamp(&self, source: &str, modified_at: &str) -> Result<()> {
         let _writing = self.writing.lock().await;
         let Some(table) = self.table().await? else { return Ok(()) };
-        table
-            .optimize(OptimizeAction::Compact { options: CompactionOptions::default(), remap_options: None })
-            .await?;
+        let unfinished = format!("source_path = {} AND modified_at = ''", quote(source));
+        table.update().only_if(unfinished).column("modified_at", quote(modified_at)).execute().await?;
+        Ok(())
+    }
+
+    /// Merge small files if there are many and drop old versions, which otherwise pile up on disk.
+    /// Failure is not fatal: the data is safe, and the next call tries again.
+    pub async fn compact(&self) {
+        if let Err(err) = self.try_compact().await {
+            eprintln!("tidying up the index: {err:#}");
+        }
+    }
+
+    async fn try_compact(&self) -> Result<()> {
+        let _writing = self.writing.lock().await;
+        let Some(table) = self.table().await? else { return Ok(()) };
+        // Merging copies whole fragments, so doing it after every small change would be wasteful.
+        if table.stats().await?.fragment_stats.num_small_fragments >= MANY_FRAGMENTS {
+            let options = CompactionOptions { target_rows_per_fragment: 1 << 16, ..Default::default() };
+            table.optimize(OptimizeAction::Compact { options, remap_options: None }).await?;
+        }
         table
             .optimize(OptimizeAction::Prune {
                 // Leaves searches running in other processes time to finish.
@@ -487,9 +507,18 @@ pub(crate) mod tests {
         assert_eq!(files[zip].records["text"], 1);
         assert_eq!(other.pieces(&Filter { under: Some(member.into()), ..Default::default() }).await.unwrap().len(), 0);
 
+        // A partly written file gets its time once it is complete.
+        let mut part = record("/p", "/p", 0, 7);
+        part.modified_at.clear();
+        store.replace(&["/p".into()], &[part]).await.unwrap();
+        assert_eq!(other.files(&Filter::default()).await.unwrap()["/p"].modified_at, "");
+        store.stamp("/p", "2026-02-02T00:00:00Z").await.unwrap();
+        assert_eq!(other.files(&Filter::default()).await.unwrap()["/p"].modified_at, "2026-02-02T00:00:00Z");
+        store.replace(&["/p".into()], &[]).await.unwrap();
+
         // Removing a directory does not touch its namesakes.
         store.replace(&[], &[record("/data/b", "/data/b", 0, 5)]).await.unwrap();
-        store.compact().await.unwrap();
+        store.compact().await;
         assert_eq!(store.remove("/d").await.unwrap(), 2);
         assert_eq!(other.files(&Filter::default()).await.unwrap().keys().collect::<Vec<_>>(), ["/data/b"]);
     }

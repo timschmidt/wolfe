@@ -204,8 +204,12 @@ async fn index_search_read_and_forget() {
     assert!(text["passages"][0]["text"].as_str().unwrap().contains("Knead"));
 
     // Changes are picked up while watching, and searches work meanwhile.
+    let secret = real(&dir).join("secret");
+    write(&secret.join("diary.txt"), "nothing yet");
+    std::os::unix::fs::symlink(&secret, docs.join("link")).unwrap();
     let watch = ok(&client, "watch", json!({ "path": docs })).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
+    write(&secret.join("diary.txt"), "My secret: whales are enormous sea creatures.");
     write(&docs.join("new/whale.txt"), "Blue whales are the largest animals that have ever lived.");
     std::fs::remove_file(docs.join("orbit.txt")).unwrap();
     let mut paths = Vec::new();
@@ -219,8 +223,22 @@ async fn index_search_read_and_forget() {
     }
     assert_eq!(paths[0], json!(docs.join("new/whale.txt")));
     assert!(!paths.contains(&json!(docs.join("orbit.txt"))), "{paths:?}");
+    let listed = ok(&client, "list_files", json!({})).await.to_string();
+    assert!(!listed.contains("diary"), "links must not be followed: {listed}");
+    assert!(error(&client, "remove", json!({ "path": docs })).await.contains("cancel it first"));
     let stopped = ok(&client, "cancel_job", json!({ "id": watch["id"] })).await;
     assert_eq!(stopped["state"], "cancelled");
+
+    // Two jobs working on the same new files store them once.
+    write(&docs.join("late/tea.txt"), "Green tea is steeped at eighty degrees.");
+    let jobs = [ok(&client, "ingest", json!({ "path": docs, "wait_seconds": 0 })).await,
+        ok(&client, "ingest", json!({ "path": docs.join("late"), "wait_seconds": 0 })).await];
+    for job in jobs {
+        let job = ok(&client, "job_status", json!({ "id": job["id"], "wait_seconds": 50 })).await;
+        assert_eq!(job["jobs"][0]["state"], "completed", "{job}");
+    }
+    let tea = ok(&client, "read_document", json!({ "path": docs.join("late/tea.txt") })).await;
+    assert_eq!(tea["total"], 1, "{tea}");
 
     ok(&client, "remove", json!({ "path": docs })).await;
     assert_eq!(ok(&client, "status", json!({})).await["files"], 0);

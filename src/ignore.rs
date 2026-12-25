@@ -86,6 +86,15 @@ pub fn absolute(path: &Path) -> Result<PathBuf> {
     Ok(clean)
 }
 
+/// [`absolute`] for a path that may continue inside a container: `mail.zip!/letter.txt`.
+pub fn absolute_member(path: &str) -> Result<String> {
+    let (file, member) = match path.find("!/") {
+        Some(i) => path.split_at(i),
+        None => (path, ""),
+    };
+    Ok(format!("{}{member}", absolute(Path::new(file))?.display()))
+}
+
 /// Every regular file at or below `root`, sorted. Symlinks inside the tree are not followed.
 /// Unreadable directories are reported through `warn` and skipped.
 pub fn collect_files(root: &Path, rules: &IgnoreRules, mut warn: impl FnMut(String)) -> Result<Vec<PathBuf>> {

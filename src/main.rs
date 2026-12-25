@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{ArgAction, ArgGroup, Parser};
 use wolfe::engine::{DeviceChoice, EngineOptions, EngineSlot, Task};
-use wolfe::ignore::{IgnoreRules, absolute};
+use wolfe::ignore::{IgnoreRules, absolute, absolute_member};
 use wolfe::ingest::{IngestOptions, Progress, ingest_tree};
 use wolfe::mcp::{McpOptions, WolfeServer, serve_http, serve_stdio, shutdown_signal};
 use wolfe::search::{Query, SearchRequest, parse_time, search};
@@ -104,7 +104,7 @@ struct Args {
 
     /// Only search this file or directory
     #[arg(long, value_name = "PATH")]
-    under: Option<PathBuf>,
+    under: Option<String>,
 
     /// Only search this kind of content: text, image, audio, audio_text, video_text, cad_text, archive_text; repeatable
     #[arg(long, value_name = "KIND", value_parser = parse_modality)]
@@ -206,7 +206,7 @@ async fn run(args: Args) -> Result<ExitCode> {
     if let Some(path) = &args.remove {
         let path = absolute(path)?;
         let removed = store.remove(path.to_str().context("the path is not valid UTF-8")?).await?;
-        store.compact().await?;
+        store.compact().await;
         println!("{}", serde_json::json!({ "records_removed": removed }));
         return Ok(ExitCode::SUCCESS);
     }
@@ -246,7 +246,7 @@ async fn run(args: Args) -> Result<ExitCode> {
     };
     let (start, end) = args.range.unwrap_or((0, args.limit));
     let filter = Filter {
-        under: args.under.map(under_text).transpose()?,
+        under: args.under.as_deref().map(absolute_member).transpose()?,
         modalities: args.modality,
         extensions: args.ext,
         modified_after: args.after.as_deref().map(parse_time).transpose()?,
@@ -256,16 +256,6 @@ async fn run(args: Args) -> Result<ExitCode> {
         SearchRequest { query, task: args.task, filter, offset: start, limit: end - start, one_per_file: args.one_per_file };
     print_hits(&search(&store, &engine, request).await?, args.json)?;
     Ok(ExitCode::SUCCESS)
-}
-
-/// A real path, or one inside a container as shown in search results.
-fn under_text(path: PathBuf) -> Result<String> {
-    let text = path.to_str().context("the path is not valid UTF-8")?;
-    let (file, member) = match text.split_once("!/") {
-        Some((file, member)) => (file, format!("!/{member}")),
-        None => (text, String::new()),
-    };
-    Ok(format!("{}{member}", absolute(file.as_ref())?.display()))
 }
 
 async fn index(
