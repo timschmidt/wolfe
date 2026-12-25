@@ -34,12 +34,12 @@ wolfe-audio = { path = "crates/wolfe-audio" }
 wolfe-extract = { path = "crates/wolfe-extract" }
 
 [dev-dependencies]
+rmcp = { version = "3.17", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 tempfile = "3"
+tokio = { version = "1", features = ["io-util", "process"] }
 
 [profile.dev]
 debug = "line-tables-only"
 
 [profile.release]
 strip = "symbols"
-lto = "thin"
-codegen-units = 4

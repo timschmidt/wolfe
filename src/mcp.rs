@@ -238,7 +238,21 @@ pub struct Status {
     jobs_running: usize,
 }
 
-type ToolResult<T> = Result<Json<T>, String>;
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct Formats {
+    formats: Vec<Format>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct Format {
+    name: &'static str,
+    extensions: &'static [&'static str],
+    /// Programs that have to be installed for this format.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    requires: &'static [&'static str],
+}
 
 fn explain(err: anyhow::Error) -> String {
     format!("{err:#}")
@@ -248,31 +262,39 @@ fn explain(err: anyhow::Error) -> String {
 impl WolfeServer {
     /// Search the indexed files by meaning. Returns the best matches, best first.
     #[tool(annotations(title = "Search files", read_only_hint = true, open_world_hint = false))]
-    async fn search(&self, Parameters(p): Parameters<SearchParams>) -> ToolResult<SearchResults> {
+    async fn search(&self, Parameters(p): Parameters<SearchParams>) -> Result<Json<SearchResults>, String> {
         self.run_search(p).await.map(Json).map_err(explain)
     }
 
     /// Read the text stored for an indexed file: its passages, transcripts, subtitles and listings, in order.
     #[tool(annotations(title = "Read indexed text", read_only_hint = true, open_world_hint = false))]
-    async fn read_document(&self, Parameters(p): Parameters<ReadParams>) -> ToolResult<Document> {
+    async fn read_document(&self, Parameters(p): Parameters<ReadParams>) -> Result<Json<Document>, String> {
         self.run_read(p).await.map(Json).map_err(explain)
     }
 
     /// List indexed files with their size, modification time and number of records.
     #[tool(annotations(title = "List indexed files", read_only_hint = true, open_world_hint = false))]
-    async fn list_files(&self, Parameters(p): Parameters<ListParams>) -> ToolResult<FileList> {
+    async fn list_files(&self, Parameters(p): Parameters<ListParams>) -> Result<Json<FileList>, String> {
         self.run_list(p).await.map(Json).map_err(explain)
     }
 
     /// Show what is indexed, which device is used, and whether the models have been downloaded.
     #[tool(annotations(title = "Index status", read_only_hint = true, open_world_hint = false))]
-    async fn status(&self) -> ToolResult<Status> {
+    async fn status(&self) -> Result<Json<Status>, String> {
         self.run_status().await.map(Json).map_err(explain)
+    }
+
+    /// List the file formats that can be indexed. Any other file is indexed if it is plain text.
+    #[tool(annotations(title = "Supported formats", read_only_hint = true, open_world_hint = false))]
+    async fn list_formats(&self) -> Json<Formats> {
+        let categories = wolfe_extract::formats::supported().iter();
+        let formats = categories.map(|c| Format { name: c.name, extensions: c.extensions, requires: c.requires }).collect();
+        Json(Formats { formats })
     }
 
     /// Show the progress of background jobs, optionally waiting for one to finish.
     #[tool(annotations(title = "Job status", read_only_hint = true, open_world_hint = false))]
-    async fn job_status(&self, Parameters(p): Parameters<JobParams>) -> ToolResult<JobList> {
+    async fn job_status(&self, Parameters(p): Parameters<JobParams>) -> Result<Json<JobList>, String> {
         let jobs = match p.id {
             Some(id) => vec![self.job(id, p.wait_seconds).await?],
             None => self.shared.jobs.list(),
@@ -289,7 +311,7 @@ impl WolfeServer {
         idempotent_hint = true,
         open_world_hint = false
     ))]
-    async fn ingest(&self, Parameters(p): Parameters<IngestParams>) -> ToolResult<JobInfo> {
+    async fn ingest(&self, Parameters(p): Parameters<IngestParams>) -> Result<Json<JobInfo>, String> {
         let (path, rules) = self.readable(&p.path, p.ignore).map_err(explain)?;
         let options = IngestOptions { reindex: p.reindex, prune: p.prune, ..Default::default() };
         let shared = self.shared.clone();
@@ -308,7 +330,7 @@ impl WolfeServer {
         idempotent_hint = true,
         open_world_hint = false
     ))]
-    async fn watch(&self, Parameters(p): Parameters<WatchParams>) -> ToolResult<JobInfo> {
+    async fn watch(&self, Parameters(p): Parameters<WatchParams>) -> Result<Json<JobInfo>, String> {
         let (path, rules) = self.readable(&p.path, p.ignore).map_err(explain)?;
         let shared = self.shared.clone();
         let id = self.shared.jobs.start(JobKind::Watch, Some(path.clone()), |progress| async move {
@@ -326,7 +348,7 @@ impl WolfeServer {
         idempotent_hint = true,
         open_world_hint = false
     ))]
-    async fn cancel_job(&self, Parameters(p): Parameters<CancelParams>) -> ToolResult<JobInfo> {
+    async fn cancel_job(&self, Parameters(p): Parameters<CancelParams>) -> Result<Json<JobInfo>, String> {
         self.shared.jobs.cancel(p.id);
         self.job(p.id, 5).await.map(Json)
     }
@@ -339,7 +361,7 @@ impl WolfeServer {
         idempotent_hint = true,
         open_world_hint = false
     ))]
-    async fn remove(&self, Parameters(p): Parameters<RemoveParams>) -> ToolResult<Removed> {
+    async fn remove(&self, Parameters(p): Parameters<RemoveParams>) -> Result<Json<Removed>, String> {
         self.run_remove(&p.path).await.map(Json).map_err(explain)
     }
 
@@ -351,7 +373,7 @@ impl WolfeServer {
         idempotent_hint = true,
         open_world_hint = true
     ))]
-    async fn download_models(&self) -> ToolResult<JobInfo> {
+    async fn download_models(&self) -> Result<Json<JobInfo>, String> {
         let id = self.shared.jobs.start(JobKind::DownloadModels, None, |_| async {
             tokio::task::spawn_blocking(models::ensure_models).await??;
             Ok(())
@@ -558,7 +580,10 @@ pub async fn serve_http(
     }
     server.unload_when_idle();
     let stop = CancellationToken::new();
-    let mut config = StreamableHttpServerConfig::default().with_cancellation_token(stop.child_token());
+    let mut config = StreamableHttpServerConfig::default()
+        .with_cancellation_token(stop.child_token())
+        // No web page has any business here.
+        .enforce_origin_validation();
     // The Host check protects local servers from web pages that rebind their DNS name.
     if address.ip().is_loopback() || !allowed_hosts.is_empty() {
         config.allowed_hosts.extend(allowed_hosts);
