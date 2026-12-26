@@ -116,6 +116,8 @@ Files inside archives and e-mails appear as `/home/me/mail.zip!/letter.txt`.
 
 ## For AI agents (MCP)
 
+See the [agent guide](docs/agents.md) for a read-only setup, example tool calls and index updates.
+
 `wolfe --mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server on stdin and stdout. For
 Claude Code:
 

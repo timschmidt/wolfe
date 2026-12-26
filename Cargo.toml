@@ -48,3 +48,7 @@ opt-level = 3
 
 [profile.release]
 strip = "symbols"
+
+# Lance 4.0.0 assumes every AVX processor supports FMA.
+[patch.crates-io]
+lance-linalg = { path = "vendor/lance-linalg" }
